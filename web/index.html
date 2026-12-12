@@ -1,0 +1,912 @@
+<!doctype html>
+<html lang="id" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BillingHub ACS</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230b0c0a'/%3E%3Cpath d='M9 8h8.5a4.5 4.5 0 0 1 0 9H9zM9 17h9.5a4.5 4.5 0 0 1 0 9H9z' fill='none' stroke='%23c8f135' stroke-width='2.6'/%3E%3C/svg%3E">
+<style>
+:root{
+  --sans:"IBM Plex Sans",ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;
+  --cond:"IBM Plex Sans Condensed","IBM Plex Sans",ui-sans-serif,system-ui,sans-serif;
+  --mono:"IBM Plex Mono",ui-monospace,"Cascadia Mono","SFMono-Regular",Consolas,monospace;
+  --r:6px; --r2:10px;
+  --lime:#c8f135; --ink:#0b0c0a;
+  --ease:cubic-bezier(.2,.7,.2,1);
+}
+/* Dark = soft graphite (not pitch black); Light = clean warm paper. One signal colour: lime. */
+[data-theme=dark]{
+  --bg:#181a1f; --panel:#1e2127; --raise:#252830; --hover:#282c34; --sel:#2d313a;
+  --line:#2e323b; --line2:#3c414c; --fg:#e7e9ed; --fg2:#a9afba; --fg3:#7a808c;
+  --lime:#c3ec4f; --acc:#c3ec4f; --acc-bg:rgba(195,236,79,.11); --amber:#f2b04a; --amber-bg:rgba(242,176,74,.13);
+  --red:#ff7a5c; --red-bg:rgba(255,122,92,.13); --blue:#86b9ff; --blue-bg:rgba(134,185,255,.13);
+  --shadow:0 24px 70px -14px rgba(0,0,0,.55),0 0 0 1px var(--line2);
+  color-scheme:dark;
+}
+[data-theme=light]{
+  --bg:#f4f4f1; --panel:#ffffff; --raise:#ffffff; --hover:#f1f0ec; --sel:#ebeae5;
+  --line:#e5e4de; --line2:#d4d2cb; --fg:#1b1d22; --fg2:#5a5f69; --fg3:#8b909a;
+  --lime:#c3ec4f; --acc:#4a7300; --acc-bg:rgba(110,160,10,.12); --amber:#a15f00; --amber-bg:rgba(200,120,0,.11);
+  --red:#c43d1f; --red-bg:rgba(196,61,31,.09); --blue:#2560b5; --blue-bg:rgba(37,96,181,.09);
+  --shadow:0 20px 60px -18px rgba(30,32,40,.28),0 0 0 1px var(--line2);
+  color-scheme:light;
+}
+[data-theme=light] .meter i.on, [data-theme=light] .model:first-child .bar i, [data-theme=light] svg.hb rect.now{background:#7fb312;fill:#7fb312}
+[data-theme=light] .dot.online{background:#7fb312} [data-theme=light] .dot.online::after{border-color:#7fb312}
+[data-theme=light] .kpi.ok .v{color:#4a7300}
+[data-theme=light] .mark{background:#1b1d22;box-shadow:none}
+*{box-sizing:border-box;margin:0}
+html,body{height:100%}
+body{background:var(--bg);color:var(--fg);font:400 13px/1.45 var(--sans);-webkit-font-smoothing:antialiased;font-feature-settings:"ss02"}
+::selection{background:var(--lime);color:var(--ink)}
+button,input,select{font:inherit;color:inherit}
+button{cursor:pointer;background:none;border:0}
+a{color:inherit}
+.mono{font-family:var(--mono);font-size:12px;letter-spacing:-.01em}
+.num{font-variant-numeric:tabular-nums}
+.dim{color:var(--fg2)} .faint{color:var(--fg3)}
+.label{font:500 10.5px/1 var(--mono);letter-spacing:.09em;text-transform:uppercase;color:var(--fg3)}
+kbd{font:500 10px/1 var(--mono);padding:3px 5px;border:1px solid var(--line2);border-bottom-width:2px;border-radius:4px;color:var(--fg2);background:var(--panel)}
+svg.i{width:16px;height:16px;flex:none;stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+::-webkit-scrollbar{width:10px;height:10px} ::-webkit-scrollbar-thumb{background:var(--line2);border-radius:10px;border:3px solid var(--bg)} ::-webkit-scrollbar-track{background:transparent}
+:focus-visible{outline:1.5px solid var(--acc);outline-offset:2px}
+[hidden]{display:none!important}
+
+/* ---------- controls ---------- */
+.btn{display:inline-flex;align-items:center;gap:7px;height:32px;padding:0 12px;border:1px solid var(--line2);border-radius:var(--r);font-weight:500;white-space:nowrap;transition:background .12s,border-color .12s,color .12s}
+.btn:hover{background:var(--hover);border-color:var(--fg3)}
+.btn:disabled{opacity:.45;pointer-events:none}
+.btn.primary{background:var(--lime);color:var(--ink);border-color:var(--lime)}
+.btn.primary:hover{filter:brightness(1.06);background:var(--lime)}
+.btn.warn:hover{color:var(--amber);border-color:var(--amber);background:var(--amber-bg)}
+.btn.danger:hover{color:var(--red);border-color:var(--red);background:var(--red-bg)}
+.btn.ghost{border-color:transparent}
+.btn.sm{height:26px;padding:0 9px;font-size:12px}
+.btn.icon{width:32px;padding:0;justify-content:center}
+.btn .spin{display:none}
+.btn.busy .spin{display:block;animation:rot .8s linear infinite}
+.btn.busy .ico{display:none}
+@keyframes rot{to{transform:rotate(360deg)}}
+.input{height:34px;width:100%;padding:0 11px;background:var(--panel);border:1px solid var(--line2);border-radius:var(--r);outline:0;transition:border-color .12s,box-shadow .12s}
+.input:hover{border-color:var(--fg3)}
+.input:focus{border-color:var(--acc);box-shadow:0 0 0 3px var(--acc-bg)}
+.input.mono{font-size:12.5px}
+
+/* ---------- login ---------- */
+#login{position:fixed;inset:0;display:grid;grid-template-columns:1.15fr 1fr;background:var(--bg)}
+.lg-art{position:relative;overflow:hidden;border-right:1px solid var(--line);padding:44px 56px;display:flex;flex-direction:column;justify-content:space-between}
+.lg-art::before{content:"";position:absolute;inset:0;background-image:linear-gradient(var(--line) 1px,transparent 1px),linear-gradient(90deg,var(--line) 1px,transparent 1px);background-size:44px 44px;mask-image:radial-gradient(120% 90% at 0% 100%,#000 10%,transparent 70%);-webkit-mask-image:radial-gradient(120% 90% at 0% 100%,#000 10%,transparent 70%);opacity:.9}
+.lg-art>*{position:relative}
+.lg-head{display:flex;align-items:center;justify-content:space-between}
+.lg-title{font:600 clamp(38px,4.6vw,64px)/1.02 var(--cond);letter-spacing:-.025em;max-width:11ch}
+.lg-title em{font-style:normal;color:var(--acc)}
+.lg-spec{display:grid;grid-template-columns:auto 1fr;gap:10px 22px;margin-top:34px;font:400 12.5px/1.4 var(--mono);color:var(--fg2)}
+.lg-spec dt{color:var(--fg3)}
+.lg-foot{display:flex;gap:18px;font:400 11.5px var(--mono);color:var(--fg3)}
+.lg-form{display:flex;align-items:center;justify-content:center;padding:40px}
+.lg-form form{width:min(340px,100%);display:grid;gap:16px}
+.lg-form h2{font:600 22px/1.2 var(--sans);letter-spacing:-.015em}
+.lg-form p{color:var(--fg2);margin-top:-8px}
+.field{display:grid;gap:7px}
+.lg-err{min-height:18px;color:var(--red);font:400 12px var(--mono)}
+.lg-form .btn{height:38px;justify-content:center}
+
+/* ---------- shell ---------- */
+#app{display:grid;grid-template-columns:224px 1fr;height:100vh}
+.rail{border-right:1px solid var(--line);background:var(--panel);display:flex;flex-direction:column;min-height:0}
+.brand{display:flex;align-items:center;gap:10px;height:60px;padding:0 18px;border-bottom:1px solid var(--line)}
+.mark{width:26px;height:26px;border-radius:7px;background:var(--ink);display:grid;place-items:center;box-shadow:0 0 0 1px var(--line2)}
+.mark svg{width:16px;height:16px}
+.brand b{font:600 14px var(--sans);letter-spacing:-.01em;white-space:nowrap}
+.brand span{font:500 10px var(--mono);color:var(--fg3);border:1px solid var(--line2);border-radius:4px;padding:2px 5px;margin-left:auto}
+.nav{padding:14px 10px;display:grid;gap:2px}
+.nav .label{padding:6px 10px 8px}
+.nav button{position:relative;display:flex;align-items:center;gap:10px;height:34px;padding:0 10px;border-radius:var(--r);color:var(--fg2);font-weight:500;text-align:left}
+.nav button:hover{background:var(--hover);color:var(--fg)}
+.nav button.on{background:var(--sel);color:var(--fg)}
+.nav button.on::before{content:"";position:absolute;left:-10px;top:8px;bottom:8px;width:3px;border-radius:0 3px 3px 0;background:var(--acc)}
+.nav .cnt{margin-left:auto;font:500 11px var(--mono);color:var(--fg3)}
+.nav .cnt.hot{color:var(--red)}
+.ports{margin-top:auto;padding:16px 18px;border-top:1px solid var(--line);display:grid;gap:8px}
+.port{display:flex;justify-content:space-between;font:400 11.5px var(--mono);color:var(--fg2)}
+.port i{display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--acc);margin-right:8px;vertical-align:1px}
+.me{display:flex;align-items:center;gap:10px;padding:12px 14px 14px 18px;border-top:1px solid var(--line)}
+.avatar{width:28px;height:28px;border-radius:50%;display:grid;place-items:center;background:var(--raise);border:1px solid var(--line2);font:600 11px var(--mono);text-transform:uppercase}
+.me .who{line-height:1.2} .me .who small{display:block;color:var(--fg3);font:400 11px var(--mono)}
+.me .btn{margin-left:auto}
+main{min-width:0;overflow:auto;position:relative}
+.top{position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:18px;height:60px;padding:0 28px;background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(8px);border-bottom:1px solid var(--line)}
+.top h1{font:600 17px var(--sans);letter-spacing:-.015em}
+.top .crumb{color:var(--fg3);font:400 12px var(--mono)}
+.top .right{margin-left:auto;display:flex;align-items:center;gap:16px}
+.clock{font:400 12px var(--mono);color:var(--fg2)}
+.live{display:inline-flex;align-items:center;gap:7px;font:500 11px var(--mono);color:var(--fg2)}
+.live i{width:7px;height:7px;border-radius:50%;background:var(--acc);box-shadow:0 0 0 3px var(--acc-bg)}
+.page{padding:24px 28px 60px;max-width:1680px}
+
+/* ---------- KPI strip ---------- */
+.kpis{display:grid;grid-template-columns:1.25fr 1.5fr 1fr 1fr 1fr;border:1px solid var(--line);border-radius:var(--r2);background:var(--panel)}
+.kpi{padding:16px 18px 15px;border-left:1px solid var(--line);min-width:0}
+.kpi:first-child{border-left:0}
+.kpi .v{font:500 38px/1 var(--cond);letter-spacing:-.03em;margin:12px 0 9px;font-variant-numeric:tabular-nums;display:flex;align-items:baseline;gap:8px}
+.kpi .v small{font:400 13px var(--mono);color:var(--fg3);letter-spacing:0}
+.kpi .s{font:400 11.5px var(--mono);color:var(--fg3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kpi.ok .v{color:var(--acc)}
+.kpi.bad .v{color:var(--red)}
+.meter{display:flex;gap:2px;height:10px;margin-bottom:8px}
+.meter i{flex:1;border-radius:1px;background:var(--line2)}
+.meter i.on{background:var(--acc)}
+.meter i.mid{background:var(--amber);opacity:.75}
+
+.duo{display:grid;grid-template-columns:1fr 330px;gap:16px;margin-top:16px}
+.panel{border:1px solid var(--line);border-radius:var(--r2);background:var(--panel);padding:16px 18px}
+.panel-h{display:flex;align-items:baseline;gap:12px;margin-bottom:14px}
+.panel-h h3{font:600 13px var(--sans)}
+.panel-h p{color:var(--fg3);font-size:12px}
+.hb-wrap{position:relative}
+svg.hb{display:block;width:100%;height:78px}
+svg.hb rect{fill:var(--line2);transition:fill .1s}
+svg.hb rect.b{fill:var(--fg3);opacity:.55}
+svg.hb rect.now{fill:var(--acc)}
+svg.hb rect:hover{fill:var(--fg);opacity:1}
+.hb-axis{display:flex;justify-content:space-between;margin-top:8px;font:400 10.5px var(--mono);color:var(--fg3)}
+.tip{position:absolute;pointer-events:none;transform:translate(-50%,-100%);background:var(--raise);border:1px solid var(--line2);border-radius:6px;padding:6px 9px;font:400 11.5px var(--mono);white-space:nowrap;box-shadow:0 8px 24px -8px rgba(0,0,0,.4);z-index:3}
+.models{display:grid;gap:9px}
+.model{display:grid;grid-template-columns:1fr auto;gap:5px 10px;font:400 12px var(--mono)}
+.model .bar{grid-column:1/-1;height:3px;background:var(--line);border-radius:2px;overflow:hidden}
+.model .bar i{display:block;height:100%;background:var(--fg2)}
+.model:first-child .bar i{background:var(--acc)}
+
+/* ---------- toolbar + table ---------- */
+.toolbar{display:flex;align-items:center;gap:12px;margin:26px 0 12px}
+.search{position:relative;flex:0 1 420px}
+.search svg{position:absolute;left:11px;top:9px;color:var(--fg3)}
+.search .input{padding-left:34px;padding-right:36px}
+.search kbd{position:absolute;right:9px;top:8px}
+.seg{display:inline-flex;border:1px solid var(--line2);border-radius:var(--r);padding:2px;background:var(--panel)}
+.seg button{height:28px;padding:0 11px;border-radius:4px;color:var(--fg2);font-weight:500;display:flex;align-items:center;gap:7px}
+.seg button:hover{color:var(--fg)}
+.seg button.on{background:var(--sel);color:var(--fg);box-shadow:0 0 0 1px var(--line2)}
+.seg b{font:500 11px var(--mono);color:var(--fg3)}
+.seg.theme button{width:30px;height:26px;padding:0;justify-content:center}
+.seg.theme button.on{color:var(--acc)}
+.toolbar .sp{margin-left:auto}
+.tbl-wrap{border:1px solid var(--line);border-radius:var(--r2);overflow:clip;background:var(--panel)}
+table{width:100%;border-collapse:collapse}
+thead th{position:sticky;top:60px;z-index:2;background:var(--panel);text-align:left;font:500 10.5px/1 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--fg3);padding:12px 14px;border-bottom:1px solid var(--line);white-space:nowrap}
+tbody td{padding:0 14px;height:46px;border-bottom:1px solid var(--line);white-space:nowrap;max-width:240px;overflow:hidden;text-overflow:ellipsis}
+tbody tr:last-child td{border-bottom:0}
+tbody tr{cursor:pointer;transition:background .08s}
+tbody tr:hover{background:var(--hover)}
+tbody tr.sel{background:var(--sel);box-shadow:inset 3px 0 0 var(--acc)}
+td.st{width:34px;padding-right:0}
+.sn{font:500 12.5px var(--mono);letter-spacing:-.01em}
+.sub{font-size:11.5px;color:var(--fg3);margin-top:1px}
+.r{text-align:right}
+.dot{position:relative;display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--fg3)}
+.dot.online{background:var(--acc)}
+.dot.online::after{content:"";position:absolute;inset:-4px;border-radius:50%;border:1.5px solid var(--acc);opacity:0;animation:ping 2.6s var(--ease) infinite}
+.dot.idle{background:var(--amber)}
+.dot.offline{background:transparent;box-shadow:inset 0 0 0 1.5px var(--fg3)}
+@keyframes ping{0%{transform:scale(.6);opacity:.7}70%,100%{transform:scale(1.5);opacity:0}}
+.rx{display:inline-flex;align-items:center;gap:8px;font:400 12px var(--mono)}
+.rx i{width:22px;height:4px;border-radius:2px;background:var(--line2);position:relative;overflow:hidden}
+.rx i::after{content:"";position:absolute;inset:0;width:var(--w);background:currentColor}
+.rx.good{color:var(--acc)} .rx.warn{color:var(--amber)} .rx.crit{color:var(--red)}
+.chip{display:inline-flex;align-items:center;gap:5px;height:20px;padding:0 7px;border-radius:4px;border:1px solid var(--line2);font:500 11px var(--mono);color:var(--fg2)}
+.chip button{color:var(--fg3);display:grid;place-items:center}
+.chip button:hover{color:var(--red)}
+.pager{display:flex;align-items:center;gap:10px;justify-content:flex-end;padding:12px 2px;font:400 12px var(--mono);color:var(--fg3)}
+.empty{padding:56px 20px;text-align:center;color:var(--fg3)}
+.empty b{display:block;color:var(--fg);font:600 14px var(--sans);margin-bottom:4px}
+.skel td div{height:10px;border-radius:3px;background:linear-gradient(90deg,var(--line) 0%,var(--line2) 50%,var(--line) 100%);background-size:200% 100%;animation:sh 1.3s linear infinite}
+@keyframes sh{to{background-position:-200% 0}}
+.pill{display:inline-flex;align-items:center;gap:6px;height:22px;padding:0 8px;border-radius:11px;font:500 11px var(--mono)}
+.pill::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+.pill.done{color:var(--acc);background:var(--acc-bg)}
+.pill.fault{color:var(--red);background:var(--red-bg)}
+.pill.running{color:var(--blue);background:var(--blue-bg)}
+.pill.pending{color:var(--fg2);background:var(--hover)}
+.link{text-decoration:underline;text-decoration-color:var(--line2);text-underline-offset:3px}
+.link:hover{text-decoration-color:var(--acc)}
+
+/* ---------- drawer ---------- */
+.scrim{position:fixed;inset:0;background:rgba(5,6,4,.42);opacity:0;pointer-events:none;transition:opacity .2s;z-index:20}
+.scrim.on{opacity:1;pointer-events:auto}
+.drawer{position:fixed;top:0;right:0;bottom:0;width:min(760px,100vw);background:var(--bg);box-shadow:var(--shadow);z-index:21;transform:translateX(104%);transition:transform .28s var(--ease);display:flex;flex-direction:column}
+.drawer.on{transform:none}
+.dh{padding:20px 24px 0;border-bottom:1px solid var(--line)}
+.dh-top{display:flex;align-items:center;gap:10px}
+.dh-top .state{font:500 11px var(--mono);color:var(--fg2);display:flex;align-items:center;gap:8px}
+.dh-top .btn{margin-left:auto}
+.dh h2{font:500 25px/1.15 var(--mono);letter-spacing:-.03em;margin:12px 0 4px;word-break:break-all}
+.dh .meta{color:var(--fg2)}
+.actions{display:flex;gap:8px;margin:16px 0 18px;flex-wrap:wrap}
+.tabs{display:flex;gap:22px}
+.tabs button{position:relative;height:38px;color:var(--fg3);font-weight:500;display:flex;align-items:center;gap:7px}
+.tabs button:hover{color:var(--fg)}
+.tabs button.on{color:var(--fg)}
+.tabs button.on::after{content:"";position:absolute;left:0;right:0;bottom:-1px;height:2px;background:var(--acc)}
+.tabs b{font:500 11px var(--mono);color:var(--fg3)}
+.db{flex:1;overflow:auto;padding:22px 24px 40px}
+.spec{display:grid;grid-template-columns:repeat(3,1fr);border:1px solid var(--line);border-radius:var(--r2)}
+.spec>div{padding:12px 14px;border-left:1px solid var(--line);border-top:1px solid var(--line);min-width:0}
+.spec>div:nth-child(3n+1){border-left:0}
+.spec>div:nth-child(-n+3){border-top:0}
+.spec .v{margin-top:7px;font:400 12.5px var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sec{margin-top:26px}
+.sec-h{display:flex;align-items:center;gap:10px;margin-bottom:12px}
+.sec-h h4{font:600 13px var(--sans)}
+.sec-h .label{margin-left:auto;min-width:0;max-width:70%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.form-row{display:grid;grid-template-columns:72px 1fr 1fr auto;gap:10px;align-items:center;padding:10px 0;border-top:1px dashed var(--line)}
+.form-row:first-of-type{border-top:0}
+.form-row .band{font:500 11px var(--mono);color:var(--fg3)}
+.tags{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.tags .input{width:160px;height:26px;font-size:12px}
+.pfilter{display:flex;gap:10px;margin-bottom:12px}
+.plist{border:1px solid var(--line);border-radius:var(--r2);overflow:hidden}
+.prow{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr) 74px;gap:14px;align-items:center;min-height:34px;padding:5px 12px;border-top:1px solid var(--line);font:400 12px var(--mono)}
+.prow:first-child{border-top:0}
+.prow .pp{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;direction:rtl;text-align:left}
+.prow .pp span{direction:ltr;unicode-bidi:bidi-override}
+.prow .pp .pre{color:var(--fg3)}
+.prow .pv{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.prow .pt{color:var(--fg3);font-size:11px;text-align:right}
+.prow.w .pv{cursor:text;border-radius:4px;padding:3px 6px;margin:-3px -6px}
+.prow.w .pv:hover{background:var(--hover);box-shadow:inset 0 0 0 1px var(--line2)}
+.prow.w .pt::before{content:"RW ";color:var(--acc)}
+.prow .input{height:26px;font-size:12px}
+.hist{display:grid;gap:0;border:1px solid var(--line);border-radius:var(--r2)}
+.hrow{display:grid;grid-template-columns:110px 1fr auto;gap:14px;align-items:center;padding:10px 14px;border-top:1px solid var(--line)}
+.hrow:first-child{border-top:0}
+.hrow .t{font:400 11.5px var(--mono);color:var(--fg3)}
+.hrow .d{min-width:0}
+.hrow .d small{display:block;color:var(--fg3);font:400 11.5px var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+/* ---------- dialog + toast ---------- */
+dialog{margin:auto;border:0;padding:0;background:var(--raise);color:var(--fg);border-radius:12px;box-shadow:var(--shadow);width:min(420px,92vw)}
+dialog::backdrop{background:rgba(5,6,4,.55)}
+.dg{padding:22px 22px 18px;display:grid;gap:12px}
+.dg h3{font:600 16px var(--sans);letter-spacing:-.01em}
+.dg p{color:var(--fg2)}
+.dg .row{display:flex;justify-content:flex-end;gap:8px;margin-top:6px}
+#toasts{position:fixed;left:20px;bottom:20px;display:grid;gap:8px;z-index:50}
+.toast{display:flex;gap:12px;align-items:flex-start;min-width:300px;max-width:440px;padding:12px 14px;background:var(--raise);border-radius:8px;box-shadow:var(--shadow);animation:tin .22s var(--ease)}
+.toast::before{content:"";flex:none;width:3px;align-self:stretch;border-radius:2px;background:var(--acc)}
+.toast.err::before{background:var(--red)} .toast.wait::before{background:var(--amber)}
+.toast b{display:block;font-weight:600}
+.toast span{color:var(--fg2);font-size:12.5px}
+@keyframes tin{from{transform:translateY(8px);opacity:0}}
+pre.code{background:var(--panel);border:1px solid var(--line);border-radius:var(--r2);padding:14px 16px;font:400 12px/1.7 var(--mono);overflow:auto;color:var(--fg2)}
+pre.code b{color:var(--acc);font-weight:400}
+
+@media (max-width:1240px){.duo{grid-template-columns:1fr}.col-fw,.col-up{display:none}}
+@media (max-width:1000px){#app{grid-template-columns:1fr}.rail{display:none}.kpis{grid-template-columns:1fr 1fr}.kpi{border-top:1px solid var(--line)}.col-ssid,.col-rx{display:none}#login{grid-template-columns:1fr}.lg-art{display:none}.spec{grid-template-columns:1fr 1fr}}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+
+<svg width="0" height="0" style="position:absolute">
+  <symbol id="i-grid" viewBox="0 0 16 16"><rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/></symbol>
+  <symbol id="i-queue" viewBox="0 0 16 16"><path d="M2.5 4h11M2.5 8h7M2.5 12h4"/><path d="M11 10.5l2 1.5-2 1.5"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 16 16"><path d="M8 2.2l6.2 11H1.8z"/><path d="M8 6.5v3M8 11.4v.1"/></symbol>
+  <symbol id="i-cpu" viewBox="0 0 16 16"><rect x="4" y="4" width="8" height="8" rx="1"/><path d="M6.5 1.8v2.2M9.5 1.8v2.2M6.5 12v2.2M9.5 12v2.2M1.8 6.5H4M1.8 9.5H4M12 6.5h2.2M12 9.5h2.2"/></symbol>
+  <symbol id="i-search" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5"/><path d="M10.4 10.4L14 14"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 16 16"><path d="M13.5 8a5.5 5.5 0 1 1-1.7-4"/><path d="M12.3 1.8v2.6H9.7"/></symbol>
+  <symbol id="i-power" viewBox="0 0 16 16"><path d="M8 1.8v5.4"/><path d="M4.6 4a5.3 5.3 0 1 0 6.8 0"/></symbol>
+  <symbol id="i-reset" viewBox="0 0 16 16"><path d="M2.5 8a5.5 5.5 0 1 0 1.7-4"/><path d="M3.7 1.8v2.6h2.6"/><path d="M8 5.5V8l1.8 1.2"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 16 16"><path d="M2.8 4.3h10.4M6.3 4.3V2.6h3.4v1.7M4.2 4.3l.6 9h6.4l.6-9"/></symbol>
+  <symbol id="i-x" viewBox="0 0 16 16"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.8"/><path d="M8 1.5v1.4M8 13.1v1.4M1.5 8h1.4M13.1 8h1.4M3.4 3.4l1 1M11.6 11.6l1 1M3.4 12.6l1-1M11.6 4.4l1-1"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 16 16"><path d="M13.2 9.6A5.6 5.6 0 0 1 6.4 2.8a5.6 5.6 0 1 0 6.8 6.8z"/></symbol>
+  <symbol id="i-out" viewBox="0 0 16 16"><path d="M6 2.5H3.5v11H6M10.5 5l3 3-3 3M13.5 8H6.5"/></symbol>
+  <symbol id="i-left" viewBox="0 0 16 16"><path d="M10 3.5L5.5 8l4.5 4.5"/></symbol>
+  <symbol id="i-right" viewBox="0 0 16 16"><path d="M6 3.5L10.5 8 6 12.5"/></symbol>
+  <symbol id="i-spin" viewBox="0 0 16 16"><path d="M8 2a6 6 0 1 1-6 6"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 16 16"><path d="M8 3v10M3 8h10"/></symbol>
+</svg>
+
+<!-- ================= LOGIN ================= -->
+<section id="login" hidden>
+  <div class="lg-art">
+    <div class="lg-head">
+      <div class="brand" style="padding:0;border:0;height:auto"><div class="mark"><svg viewBox="0 0 32 32"><path d="M9 8h8.5a4.5 4.5 0 0 1 0 9H9zM9 17h9.5a4.5 4.5 0 0 1 0 9H9z" fill="none" stroke="#c8f135" stroke-width="2.6"/></svg></div><b>BillingHub ACS</b></div>
+      <div style="display:flex;align-items:center;gap:14px"><span class="clock" data-clock></span>
+        <div class="seg theme" data-theme-seg><button data-th="light" title="Mode terang"><svg class="i"><use href="#i-sun"/></svg></button><button data-th="dark" title="Mode gelap"><svg class="i"><use href="#i-moon"/></svg></button></div></div>
+    </div>
+    <div>
+      <div class="lg-title">Setiap ONT di jaringan, <em>dalam satu kendali.</em></div>
+      <dl class="lg-spec">
+        <dt>protokol</dt><dd>TR-069 / CWMP · IGD &amp; TR-181</dd>
+        <dt>mesin</dt><dd>Rust · SQLite WAL · tanpa MongoDB</dd>
+        <dt>integrasi</dt><dd>NBI kompatibel GenieACS · port 7557</dd>
+        <dt>summon</dt><dd>Connection Request Digest &amp; Basic</dd>
+      </dl>
+    </div>
+    <div class="lg-foot"><span>billinghub.id</span><span data-ver></span></div>
+  </div>
+  <div class="lg-form">
+    <form id="loginForm" autocomplete="on">
+      <h2>Masuk ke konsol</h2>
+      <p>Gunakan akun admin yang ada di <span class="mono">config.toml</span>.</p>
+      <label class="field"><span class="label">Username</span><input class="input" name="username" autocomplete="username" required autofocus></label>
+      <label class="field"><span class="label">Password</span><input class="input" name="password" type="password" autocomplete="current-password" required></label>
+      <div class="lg-err" id="loginErr"></div>
+      <button class="btn primary" type="submit"><svg class="i spin"><use href="#i-spin"/></svg><span>Masuk</span></button>
+    </form>
+  </div>
+</section>
+
+<!-- ================= APP ================= -->
+<div id="app" hidden>
+  <aside class="rail">
+    <div class="brand"><div class="mark"><svg viewBox="0 0 32 32"><path d="M9 8h8.5a4.5 4.5 0 0 1 0 9H9zM9 17h9.5a4.5 4.5 0 0 1 0 9H9z" fill="none" stroke="#c8f135" stroke-width="2.6"/></svg></div><b>BillingHub ACS</b></div>
+    <nav class="nav">
+      <div class="label">Operasional</div>
+      <button data-view="devices"><svg class="i"><use href="#i-grid"/></svg>Perangkat<span class="cnt" id="nDev">–</span></button>
+      <button data-view="tasks"><svg class="i"><use href="#i-queue"/></svg>Antrian task<span class="cnt" id="nTask">–</span></button>
+      <button data-view="faults"><svg class="i"><use href="#i-alert"/></svg>Fault<span class="cnt" id="nFault">–</span></button>
+      <div class="label" style="margin-top:14px">Server</div>
+      <button data-view="system"><svg class="i"><use href="#i-cpu"/></svg>Sistem &amp; NBI</button>
+    </nav>
+    <div class="ports"><div class="label" style="display:flex;justify-content:space-between;margin-bottom:2px"><span>Listener</span><span data-ver></span></div><div id="ports" style="display:grid;gap:8px"></div></div>
+    <div class="me"><div class="avatar" id="avatar">a</div><div class="who"><span id="who">admin</span><small>administrator</small></div>
+      <button class="btn icon ghost" id="logout" title="Keluar"><svg class="i"><use href="#i-out"/></svg></button></div>
+  </aside>
+
+  <main id="main">
+    <header class="top">
+      <div><h1 id="title">Perangkat</h1></div>
+      <span class="crumb" id="crumb"></span>
+      <div class="right">
+        <span class="live" title="Sesi CWMP yang sedang berjalan"><i></i><span id="sess">0 sesi</span></span>
+        <span class="clock" data-clock></span>
+        <div class="seg theme" data-theme-seg><button data-th="light" title="Mode terang"><svg class="i"><use href="#i-sun"/></svg></button><button data-th="dark" title="Mode gelap"><svg class="i"><use href="#i-moon"/></svg></button></div>
+      </div>
+    </header>
+
+    <!-- devices -->
+    <div class="page" data-page="devices">
+      <div class="kpis" id="kpis"></div>
+      <div class="duo">
+        <div class="panel">
+          <div class="panel-h"><h3>Terakhir terlihat</h3><p>Sebaran inform terakhir tiap ONT selama 24 jam. Lonjakan di satu titik berarti banyak ONT berhenti melapor bersamaan.</p></div>
+          <div class="hb-wrap" id="hb"></div>
+          <div class="hb-axis"><span>24 jam lalu</span><span>18 jam</span><span>12 jam</span><span>6 jam</span><span>sekarang</span></div>
+        </div>
+        <div class="panel">
+          <div class="panel-h"><h3>Model perangkat</h3></div>
+          <div class="models" id="models"></div>
+        </div>
+      </div>
+      <div class="toolbar">
+        <label class="search"><svg class="i"><use href="#i-search"/></svg><input class="input" id="q" placeholder="Cari serial, PPPoE, SSID, IP…" autocomplete="off" spellcheck="false"><kbd>/</kbd></label>
+        <div class="seg" id="seg">
+          <button data-s="" class="on">Semua <b id="cAll">0</b></button>
+          <button data-s="online">Online <b id="cOn">0</b></button>
+          <button data-s="idle">Jeda <b id="cIdle">0</b></button>
+          <button data-s="offline">Offline <b id="cOff">0</b></button>
+        </div>
+        <button class="btn sp" id="reload"><svg class="i ico"><use href="#i-refresh"/></svg><svg class="i spin"><use href="#i-spin"/></svg>Muat ulang</button>
+      </div>
+      <div class="tbl-wrap">
+        <table>
+          <thead><tr><th></th><th>Perangkat</th><th>PPPoE</th><th>IP WAN</th><th class="col-ssid">SSID</th><th class="col-fw">Firmware</th><th class="col-rx">Redaman</th><th class="col-up">Uptime</th><th class="r">Inform</th></tr></thead>
+          <tbody id="rows"></tbody>
+        </table>
+      </div>
+      <div class="pager" id="pager"></div>
+    </div>
+
+    <!-- tasks -->
+    <div class="page" data-page="tasks" hidden>
+      <div class="tbl-wrap"><table><thead><tr><th>Waktu</th><th>Perangkat</th><th>Task</th><th>Status</th><th>Keterangan</th><th></th></tr></thead><tbody id="taskRows"></tbody></table></div>
+    </div>
+
+    <!-- faults -->
+    <div class="page" data-page="faults" hidden>
+      <div class="tbl-wrap"><table><thead><tr><th>Waktu</th><th>Perangkat</th><th>Sumber</th><th>Kode</th><th>Pesan</th><th></th></tr></thead><tbody id="faultRows"></tbody></table></div>
+    </div>
+
+    <!-- system -->
+    <div class="page" data-page="system" hidden>
+      <div class="spec" id="sysSpec"></div>
+      <div class="sec">
+        <div class="sec-h"><h4>Contoh panggilan NBI</h4><span class="label">kompatibel GenieACS</span></div>
+        <pre class="code" id="nbiEx"></pre>
+      </div>
+    </div>
+  </main>
+</div>
+
+<div class="scrim" id="scrim"></div>
+<aside class="drawer" id="drawer" aria-hidden="true">
+  <div class="dh">
+    <div class="dh-top"><span class="state" id="dState"></span>
+      <button class="btn icon ghost" id="dClose" title="Tutup (Esc)"><svg class="i"><use href="#i-x"/></svg></button></div>
+    <h2 id="dSerial">—</h2>
+    <div class="meta" id="dMeta"></div>
+    <div class="actions">
+      <button class="btn" data-act="refresh"><svg class="i ico"><use href="#i-refresh"/></svg><svg class="i spin"><use href="#i-spin"/></svg>Sinkronkan</button>
+      <button class="btn warn" data-act="reboot"><svg class="i ico"><use href="#i-power"/></svg><svg class="i spin"><use href="#i-spin"/></svg>Reboot</button>
+      <button class="btn danger" data-act="factory"><svg class="i ico"><use href="#i-reset"/></svg><svg class="i spin"><use href="#i-spin"/></svg>Factory reset</button>
+      <button class="btn danger ghost" data-act="delete" style="margin-left:auto"><svg class="i ico"><use href="#i-trash"/></svg><svg class="i spin"><use href="#i-spin"/></svg>Hapus</button>
+    </div>
+    <div class="tabs" id="dTabs">
+      <button data-t="summary" class="on">Ringkasan</button>
+      <button data-t="params">Parameter <b id="dPc">0</b></button>
+      <button data-t="history">Riwayat <b id="dHc">0</b></button>
+    </div>
+  </div>
+  <div class="db" id="dBody"></div>
+</aside>
+
+<dialog id="dlg"><form method="dialog" class="dg">
+  <h3 id="dlgT"></h3><p id="dlgB"></p>
+  <input class="input mono" id="dlgI" hidden autocomplete="off" spellcheck="false">
+  <div class="row"><button class="btn" value="no">Batal</button><button class="btn primary" id="dlgOk" value="ok">Lanjutkan</button></div>
+</form></dialog>
+<div id="toasts"></div>
+
+<script>
+"use strict";
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const ic = (n, cls = "i") => `<svg class="${cls}"><use href="#i-${n}"/></svg>`;
+const S = { view: "devices", q: "", state: "", page: 1, size: 50, total: 0, sel: null, dev: null, tab: "summary", pf: "", me: null, stats: null };
+
+/* ---------- api ---------- */
+async function api(path, opt = {}) {
+  const init = { credentials: "same-origin", method: opt.method || "GET", headers: {} };
+  if (opt.body !== undefined) { init.body = JSON.stringify(opt.body); init.headers["Content-Type"] = "application/json"; }
+  const r = await fetch("/api" + path, init);
+  const txt = await r.text();
+  let data = null; try { data = txt ? JSON.parse(txt) : null; } catch (_) {}
+  if (r.status === 401 && path !== "/login") { showLogin(); throw new Error("Sesi berakhir, silakan masuk lagi"); }
+  if (!r.ok) throw new Error((data && data.error) || `HTTP ${r.status}`);
+  return { status: r.status, data };
+}
+
+/* ---------- format ---------- */
+const MON = ["Jan","Feb","Mar","Apr","Mei","Jun","Jul","Agu","Sep","Okt","Nov","Des"];
+const pad = n => String(n).padStart(2, "0");
+function ago(iso) {
+  if (!iso) return "—";
+  const s = (Date.now() - Date.parse(iso)) / 1000;
+  if (s < 45) return "baru saja";
+  if (s < 3600) return Math.round(s / 60) + " mnt";
+  if (s < 86400) return Math.round(s / 3600) + " jam";
+  return Math.round(s / 86400) + " hari";
+}
+function when(iso) { if (!iso) return "—"; const d = new Date(iso); return `${d.getDate()} ${MON[d.getMonth()]} ${pad(d.getHours())}:${pad(d.getMinutes())}`; }
+function dur(sec) {
+  if (sec == null || isNaN(sec)) return "—";
+  const d = Math.floor(sec / 86400), h = Math.floor(sec % 86400 / 3600), m = Math.floor(sec % 3600 / 60);
+  return d ? `${d}h ${pad(h)}j` : h ? `${h}j ${pad(m)}m` : `${m}m`;
+}
+function rx(v) {
+  if (v == null || v === "") return null;
+  let n = parseFloat(v); if (isNaN(n)) return null;
+  if (n > 0) n = 10 * Math.log10(n / 10000);           // raw 0.1 uW units -> dBm
+  if (n < -50 || n > 10) return null;
+  const cls = n >= -24 ? "good" : n >= -27 ? "warn" : "crit";
+  const w = Math.max(8, Math.min(100, (n + 32) / 24 * 100));
+  return `<span class="rx ${cls}"><i style="--w:${w}%"></i>${n.toFixed(1)}</span>`;
+}
+const STATE = { online: "Online", idle: "Jeda", offline: "Offline" };
+const TASKN = { getParameterValues: "Baca parameter", setParameterValues: "Ubah parameter", refreshObject: "Sinkronkan", addObject: "Tambah objek", deleteObject: "Hapus objek", reboot: "Reboot", factoryReset: "Factory reset", download: "Upgrade firmware" };
+const TSTAT = { pending: "Menunggu", running: "Berjalan", done: "Selesai", fault: "Gagal" };
+
+/* ---------- toast + dialog ---------- */
+function toast(title, msg = "", kind = "") {
+  const el = document.createElement("div");
+  el.className = "toast " + kind;
+  el.innerHTML = `<div><b>${esc(title)}</b>${msg ? `<span>${esc(msg)}</span>` : ""}</div>`;
+  $("#toasts").append(el);
+  setTimeout(() => { el.style.transition = "opacity .3s"; el.style.opacity = 0; setTimeout(() => el.remove(), 320); }, kind === "err" ? 7000 : 4500);
+}
+function ask({ title, body, ok = "Lanjutkan", danger = false, typed = null }) {
+  const d = $("#dlg"), inp = $("#dlgI"), okb = $("#dlgOk");
+  $("#dlgT").textContent = title; $("#dlgB").innerHTML = body;
+  okb.textContent = ok; okb.className = "btn " + (danger ? "danger" : "primary");
+  if (danger) okb.style.cssText = "background:var(--red);border-color:var(--red);color:#fff"; else okb.style.cssText = "";
+  inp.hidden = !typed; inp.value = ""; inp.placeholder = typed || "";
+  okb.disabled = !!typed;
+  inp.oninput = () => { okb.disabled = inp.value.trim() !== typed; };
+  d.returnValue = ""; d.showModal(); if (typed) inp.focus();
+  return new Promise(res => d.addEventListener("close", () => res(d.returnValue === "ok"), { once: true }));
+}
+function busy(btn, on) { if (btn) { btn.classList.toggle("busy", on); btn.disabled = on; } }
+
+/* ---------- auth ---------- */
+function showLogin() { $("#app").hidden = true; $("#login").hidden = false; closeDrawer(); }
+$("#loginForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  const f = e.target, b = $("button", f);
+  $("#loginErr").textContent = ""; busy(b, true);
+  try {
+    await api("/login", { method: "POST", body: { username: f.username.value, password: f.password.value } });
+    f.password.value = ""; await boot();
+  } catch (err) { $("#loginErr").textContent = err.message; }
+  busy(b, false);
+});
+$("#logout").onclick = async () => { try { await api("/logout", { method: "POST" }); } catch (_) {} showLogin(); };
+
+/* ---------- theme + clock ---------- */
+function setTheme(t, save) {
+  document.documentElement.dataset.theme = t;
+  if (save) localStorage.bhTheme = t;
+  $$("[data-th]").forEach(b => b.classList.toggle("on", b.dataset.th === t));
+}
+$$("[data-theme-seg]").forEach(s => s.addEventListener("click", e => { const b = e.target.closest("[data-th]"); if (b) setTheme(b.dataset.th, true); }));
+const sysDark = window.matchMedia && matchMedia("(prefers-color-scheme: dark)");
+setTheme(localStorage.bhTheme || (sysDark && sysDark.matches ? "dark" : "light"));
+if (sysDark) sysDark.addEventListener("change", e => { if (!localStorage.bhTheme) setTheme(e.matches ? "dark" : "light"); });
+const tz = (() => { try { return new Intl.DateTimeFormat("id-ID", { timeZoneName: "short" }).formatToParts(new Date()).find(p => p.type === "timeZoneName").value; } catch (_) { return ""; } })();
+function tick() { const d = new Date(); const s = `${d.getDate()} ${MON[d.getMonth()]} ${d.getFullYear()} · ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())} ${tz}`; $$("[data-clock]").forEach(e => e.textContent = s); }
+setInterval(tick, 1000); tick();
+
+/* ---------- navigation ---------- */
+const TITLES = { devices: "Perangkat", tasks: "Antrian task", faults: "Fault", system: "Sistem & NBI" };
+function go(v) {
+  S.view = v;
+  $$(".nav button").forEach(b => b.classList.toggle("on", b.dataset.view === v));
+  $$("[data-page]").forEach(p => p.hidden = p.dataset.page !== v);
+  $("#title").textContent = TITLES[v];
+  $("#crumb").textContent = "";
+  ({ devices: loadDevices, tasks: loadTasks, faults: loadFaults, system: loadSystem })[v]();
+  $("#main").scrollTop = 0;
+}
+$$(".nav button").forEach(b => b.onclick = () => go(b.dataset.view));
+
+/* ---------- stats ---------- */
+async function loadStats() {
+  const { data: s } = await api("/stats"); S.stats = s;
+  $("#nDev").textContent = s.total.toLocaleString("id-ID");
+  $("#nTask").textContent = s.pendingTasks; $("#nTask").classList.toggle("hot", false);
+  $("#nFault").textContent = s.faults; $("#nFault").classList.toggle("hot", s.faults > 0);
+  $("#sess").textContent = `${s.sessions} sesi`;
+  const pct = s.total ? s.online / s.total : 0, pct24 = s.total ? s.online24h / s.total : 0;
+  const ticks = 40, on = Math.round(pct * ticks), mid = Math.round(pct24 * ticks);
+  const meter = Array.from({ length: ticks }, (_, i) => `<i class="${i < on ? "on" : i < mid ? "mid" : ""}"></i>`).join("");
+  const off = s.total - s.online24h;
+  $("#kpis").innerHTML = `
+    <div class="kpi"><div class="label">Total perangkat</div><div class="v">${s.total.toLocaleString("id-ID")}</div><div class="s">${s.models.length} model · ${esc(s.models[0] ? s.models[0].name : "—")} terbanyak</div></div>
+    <div class="kpi ok"><div class="label">Online · 15 menit</div><div class="v">${s.online.toLocaleString("id-ID")}<small>${(pct * 100).toFixed(1)}%</small></div><div class="meter">${meter}</div><div class="s">${(s.online24h - s.online).toLocaleString("id-ID")} jeda · ${off.toLocaleString("id-ID")} offline &gt;24 jam</div></div>
+    <div class="kpi"><div class="label">Aktif 1 jam</div><div class="v">${s.online1h.toLocaleString("id-ID")}</div><div class="s">24 jam: ${s.online24h.toLocaleString("id-ID")}</div></div>
+    <div class="kpi"><div class="label">Antrian task</div><div class="v">${s.pendingTasks}</div><div class="s">menunggu sesi ONT</div></div>
+    <div class="kpi ${s.faults ? "bad" : ""}"><div class="label">Fault tercatat</div><div class="v">${s.faults}</div><div class="s">${s.faults ? "perlu ditinjau" : "tidak ada masalah"}</div></div>`;
+  drawHeartbeat(s.heartbeat);
+  const mx = Math.max(1, ...s.models.map(m => m.count));
+  $("#models").innerHTML = s.models.length ? s.models.slice(0, 6).map(m => `<div class="model"><span>${esc(m.name)}</span><span class="dim num">${m.count}</span><div class="bar"><i style="width:${m.count / mx * 100}%"></i></div></div>`).join("") : `<div class="faint">Belum ada perangkat.</div>`;
+}
+function drawHeartbeat(arr) {
+  const W = 480, H = 78, n = arr.length, g = 2.2, bw = (W - (n - 1) * g) / n, mx = Math.max(1, ...arr);
+  let svg = `<svg class="hb" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">`;
+  arr.forEach((v, i) => {
+    const h = v ? Math.max(3, Math.sqrt(v / mx) * (H - 4)) : 1.5;
+    svg += `<rect x="${(i * (bw + g)).toFixed(2)}" y="${(H - h).toFixed(2)}" width="${bw.toFixed(2)}" height="${h.toFixed(2)}" rx="1.2" data-i="${i}" data-v="${v}" class="${v ? (i === n - 1 ? "now" : "b") : ""}"/>`;
+  });
+  $("#hb").innerHTML = svg + `</svg><div class="tip" hidden></div>`;
+  const tip = $("#hb .tip");
+  $("#hb svg").onmousemove = e => {
+    const r = e.target.closest("rect"); if (!r) { tip.hidden = true; return; }
+    const i = +r.dataset.i, end = new Date(Date.now() - (n - 1 - i) * 1800e3), start = new Date(end - 1800e3);
+    const box = $("#hb").getBoundingClientRect(), rb = r.getBoundingClientRect();
+    tip.innerHTML = `${pad(start.getHours())}:${pad(start.getMinutes())}–${pad(end.getHours())}:${pad(end.getMinutes())} · <b>${r.dataset.v}</b> ONT`;
+    tip.style.left = (rb.left + rb.width / 2 - box.left) + "px"; tip.style.top = (rb.top - box.top - 8) + "px"; tip.hidden = false;
+  };
+  $("#hb svg").onmouseleave = () => tip.hidden = true;
+}
+
+/* ---------- devices ---------- */
+let qTimer = null, devSeq = 0;
+function skeleton(n = 8) {
+  const w = [0, 130, 110, 100, 120, 90, 60, 50, 50];
+  return Array.from({ length: n }, () => `<tr class="skel">${w.map((x, i) => `<td class="${["st","","","","col-ssid","col-fw","col-rx","col-up","r"][i]}">${x ? `<div style="width:${x * (.6 + Math.random() * .4)}px"></div>` : ""}</td>`).join("")}</tr>`).join("");
+}
+async function loadDevices(quiet) {
+  const seq = ++devSeq;
+  if (!quiet) $("#rows").innerHTML = skeleton();
+  const p = new URLSearchParams({ q: S.q, state: S.state, page: S.page, size: S.size });
+  const { data } = await api("/devices?" + p);
+  if (seq !== devSeq) return;
+  S.total = data.total;
+  const c = data.counts || {};
+  $("#cAll").textContent = (c.online || 0) + (c.idle || 0) + (c.offline || 0);
+  $("#cOn").textContent = c.online || 0; $("#cIdle").textContent = c.idle || 0; $("#cOff").textContent = c.offline || 0;
+  if (!data.items.length) {
+    $("#rows").innerHTML = `<tr><td colspan="9" class="empty"><b>${S.q ? "Tidak ada yang cocok" : "Belum ada perangkat"}</b>${S.q ? `Tidak ada perangkat untuk “${esc(S.q)}”.` : "Arahkan ACS URL di ONT ke server ini (port CWMP 7547); perangkat muncul setelah inform pertama."}</td></tr>`;
+  } else {
+    $("#rows").innerHTML = data.items.map(d => `
+      <tr data-id="${esc(d.id)}" class="${S.sel === d.id ? "sel" : ""}">
+        <td class="st"><span class="dot ${d.state}" title="${STATE[d.state]}"></span></td>
+        <td><div class="sn">${esc(d.serial)}</div><div class="sub">${esc(d.productClass || d.oui)}${d.tags.length ? " · " + d.tags.map(esc).join(", ") : ""}</div></td>
+        <td class="mono">${esc(d.pppoe || "—")}</td>
+        <td class="mono">${esc(d.wanIp || "—")}</td>
+        <td class="col-ssid">${esc((d.ssid || [])[0] || "—")}</td>
+        <td class="mono dim col-fw">${esc(d.firmware || "—")}</td>
+        <td class="col-rx">${rx(d.rxPower) || '<span class="faint">—</span>'}</td>
+        <td class="mono dim col-up">${dur(d.uptime)}</td>
+        <td class="mono r ${d.state === "online" ? "" : "dim"}" title="${esc(when(d.lastInform))}">${ago(d.lastInform)}</td>
+      </tr>`).join("");
+  }
+  const from = data.total ? (S.page - 1) * S.size + 1 : 0, to = Math.min(S.page * S.size, data.total), pages = Math.max(1, Math.ceil(data.total / S.size));
+  $("#pager").innerHTML = `<span>${from.toLocaleString("id-ID")}–${to.toLocaleString("id-ID")} dari ${data.total.toLocaleString("id-ID")}</span>
+    <button class="btn icon sm" id="pPrev" ${S.page <= 1 ? "disabled" : ""}>${ic("left")}</button>
+    <span>${S.page} / ${pages}</span>
+    <button class="btn icon sm" id="pNext" ${S.page >= pages ? "disabled" : ""}>${ic("right")}</button>`;
+  $("#pPrev").onclick = () => { S.page--; loadDevices(); };
+  $("#pNext").onclick = () => { S.page++; loadDevices(); };
+  $("#crumb").textContent = S.q ? `cari: ${S.q}` : "";
+}
+$("#rows").addEventListener("click", e => { const tr = e.target.closest("tr[data-id]"); if (tr) openDrawer(tr.dataset.id); });
+$("#q").addEventListener("input", e => { clearTimeout(qTimer); qTimer = setTimeout(() => { S.q = e.target.value.trim(); S.page = 1; loadDevices(); }, 220); });
+$("#seg").addEventListener("click", e => { const b = e.target.closest("button"); if (!b) return; $$("#seg button").forEach(x => x.classList.toggle("on", x === b)); S.state = b.dataset.s; S.page = 1; loadDevices(); });
+$("#reload").onclick = async e => { const b = e.currentTarget; busy(b, true); try { await Promise.all([loadStats(), loadDevices(true)]); } finally { busy(b, false); } };
+
+/* ---------- drawer ---------- */
+function closeDrawer() {
+  $("#drawer").classList.remove("on"); $("#scrim").classList.remove("on"); $("#drawer").setAttribute("aria-hidden", "true");
+  S.sel = null; S.dev = null; $$("#rows tr.sel").forEach(r => r.classList.remove("sel"));
+}
+$("#dClose").onclick = closeDrawer; $("#scrim").onclick = closeDrawer;
+async function openDrawer(id, keepTab) {
+  S.sel = id; if (!keepTab) { S.tab = "summary"; S.pf = ""; }
+  $$("#rows tr").forEach(r => r.classList.toggle("sel", r.dataset.id === id));
+  $("#drawer").classList.add("on"); $("#scrim").classList.add("on"); $("#drawer").setAttribute("aria-hidden", "false");
+  if (!keepTab) { $("#dBody").innerHTML = `<div class="faint mono">Memuat…</div>`; }
+  try { const { data } = await api("/devices/" + encodeURIComponent(id)); if (S.sel !== id) return; S.dev = data; renderDrawer(); }
+  catch (err) { $("#dBody").innerHTML = `<div class="empty"><b>Gagal memuat</b>${esc(err.message)}</div>`; }
+}
+function paramMap(d) { const m = new Map(); for (const p of d.params) m.set(p[0], p); return m; }
+function renderDrawer() {
+  const d = S.dev; if (!d) return;
+  $("#dState").innerHTML = `<span class="dot ${d.state}"></span>${STATE[d.state]} · inform ${ago(d.lastInform)}${d.lastInform && ago(d.lastInform) !== "baru saja" ? " lalu" : ""}`;
+  $("#dSerial").textContent = d.serial;
+  $("#dMeta").innerHTML = `${esc(d.productClass || "—")} · ${esc(d.manufacturer || d.oui)} <span class="faint mono">· ${esc(d.root.replace(/\.$/, ""))}</span>`;
+  const leaves = d.params.filter(p => !p[4]);
+  $("#dPc").textContent = leaves.length; $("#dHc").textContent = d.tasks.length + d.faults.length;
+  $$("#dTabs button").forEach(b => b.classList.toggle("on", b.dataset.t === S.tab));
+  ({ summary: renderSummary, params: renderParams, history: renderHistory })[S.tab]();
+}
+$("#dTabs").addEventListener("click", e => { const b = e.target.closest("button"); if (!b) return; S.tab = b.dataset.t; renderDrawer(); $("#dBody").scrollTop = 0; });
+
+function renderSummary() {
+  const d = S.dev, pm = paramMap(d), v = p => { const x = pm.get(p); return x ? x[1] : null; };
+  const spec = [
+    ["Device ID", d.id], ["IP inform", d.ip], ["Firmware", d.firmware],
+    ["PPPoE", d.pppoe], ["IP WAN", d.wanIp], ["Uptime", dur(d.uptime)],
+    ["Terdaftar", when(d.registered)], ["Boot terakhir", when(d.lastBoot)], ["Redaman RX", null],
+  ];
+  // WiFi instances
+  const wifi = [];
+  for (const [path] of pm) {
+    let m = path.match(/^(.*WLANConfiguration\.(\d+)\.)SSID$/);
+    if (m) {
+      const b = m[1];
+      const key = [b + "KeyPassphrase", b + "PreSharedKey.1.KeyPassphrase", b + "PreSharedKey.1.PreSharedKey"].find(k => pm.has(k));
+      wifi.push({ n: +m[2], ssid: path, key, val: v(path) });
+    }
+    m = path.match(/^Device\.WiFi\.SSID\.(\d+)\.SSID$/);
+    if (m) { const k = `Device.WiFi.AccessPoint.${m[1]}.Security.KeyPassphrase`; wifi.push({ n: +m[1], ssid: path, key: pm.has(k) ? k : null, val: v(path) }); }
+  }
+  wifi.sort((a, b) => a.n - b.n);
+  const pppU = [...pm.keys()].find(k => /(WANPPPConnection|PPP\.Interface)\.\d+\.Username$/.test(k));
+  const pppP = pppU && pppU.replace(/Username$/, "Password");
+  const rxHtml = rx(d.rxPower);
+  $("#dBody").innerHTML = `
+    <div class="spec">${spec.map(([k, val]) => `<div><div class="label">${k}</div><div class="v" title="${esc(val)}">${k === "Redaman RX" ? (rxHtml ? rxHtml + ' <span class="faint">dBm</span>' : "—") : esc(val || "—")}</div></div>`).join("")}</div>
+    <div class="sec"><div class="sec-h"><h4>WiFi</h4><span class="label">${wifi.length} SSID</span></div>
+      ${wifi.length ? wifi.map((w, i) => `<form class="form-row" data-wifi="${i}">
+        <span class="band">SSID ${w.n}</span>
+        <input class="input" name="ssid" value="${esc(w.val)}" spellcheck="false" maxlength="32">
+        <input class="input" name="key" type="password" placeholder="${w.key ? "Password baru (min 8)" : "Path password tidak ditemukan"}" ${w.key ? "" : "disabled"} autocomplete="new-password" minlength="8" maxlength="63">
+        <button class="btn"><svg class="i ico"><use href="#i-refresh"/></svg><svg class="i spin"><use href="#i-spin"/></svg>Terapkan</button></form>`).join("")
+      : `<div class="faint">Parameter WiFi belum ditemukan. Klik <b>Sinkronkan</b> untuk membaca seluruh parameter.</div>`}
+    </div>
+    <div class="sec"><div class="sec-h"><h4>PPPoE</h4><span class="label">${esc(pppU ? pppU.replace(/Username$/, "") : "tidak ditemukan")}</span></div>
+      ${pppU ? `<form class="form-row" id="pppForm" style="grid-template-columns:72px 1fr 1fr auto">
+        <span class="band">Akun</span>
+        <input class="input mono" name="user" value="${esc(v(pppU))}" spellcheck="false">
+        <input class="input" name="pass" type="password" placeholder="Password baru" autocomplete="new-password">
+        <button class="btn"><svg class="i ico"><use href="#i-refresh"/></svg><svg class="i spin"><use href="#i-spin"/></svg>Terapkan</button></form>` : `<div class="faint">Koneksi PPPoE belum terbaca.</div>`}
+    </div>
+    <div class="sec"><div class="sec-h"><h4>Tag</h4><span class="label">untuk filter NBI &amp; billing</span></div>
+      <div class="tags" id="tags">${d.tags.map(t => `<span class="chip">${esc(t)}<button data-tag="${esc(t)}" title="Hapus tag">${ic("x")}</button></span>`).join("")}
+      <form id="tagForm" style="display:contents"><input class="input" name="tag" placeholder="+ tag baru" spellcheck="false"></form></div>
+    </div>`;
+  $$("[data-wifi]").forEach(f => f.onsubmit = async e => {
+    e.preventDefault(); const w = wifi[+f.dataset.wifi], vals = [];
+    const ssid = f.ssid.value.trim(), key = f.key.value;
+    if (!ssid) return toast("SSID kosong", "", "err");
+    if (ssid !== w.val) vals.push([w.ssid, ssid, "xsd:string"]);
+    if (key) { if (key.length < 8) return toast("Password minimal 8 karakter", "", "err"); vals.push([w.key, key, "xsd:string"]); }
+    if (!vals.length) return toast("Tidak ada perubahan");
+    await runTask({ name: "setParameterValues", parameterValues: vals }, $("button", f), "WiFi diperbarui");
+  });
+  const pf = $("#pppForm");
+  if (pf) pf.onsubmit = async e => {
+    e.preventDefault(); const vals = [];
+    if (pf.user.value.trim() && pf.user.value.trim() !== v(pppU)) vals.push([pppU, pf.user.value.trim(), "xsd:string"]);
+    if (pf.pass.value) vals.push([pppP, pf.pass.value, "xsd:string"]);
+    if (!vals.length) return toast("Tidak ada perubahan");
+    await runTask({ name: "setParameterValues", parameterValues: vals }, $("button", pf), "PPPoE diperbarui");
+  };
+  $("#tagForm").onsubmit = async e => {
+    e.preventDefault(); const t = e.target.tag.value.trim(); if (!t) return;
+    try { await api(`/devices/${encodeURIComponent(d.id)}/tags`, { method: "POST", body: { tag: t } }); await openDrawer(d.id, true); loadDevices(true); } catch (err) { toast("Gagal menambah tag", err.message, "err"); }
+  };
+  $$("#tags [data-tag]").forEach(b => b.onclick = async () => {
+    try { await api(`/devices/${encodeURIComponent(d.id)}/tags/${encodeURIComponent(b.dataset.tag)}`, { method: "DELETE" }); await openDrawer(d.id, true); loadDevices(true); } catch (err) { toast("Gagal menghapus tag", err.message, "err"); }
+  });
+}
+
+function renderParams() {
+  const d = S.dev, LIMIT = 800;
+  $("#dBody").innerHTML = `<div class="pfilter"><label class="search" style="flex:1"><svg class="i"><use href="#i-search"/></svg><input class="input mono" id="pf" placeholder="Filter path atau nilai… (mis. SSID, WANPPP, RXPower)" value="${esc(S.pf)}" spellcheck="false"></label></div><div class="plist" id="plist"></div><div class="faint mono" id="pmore" style="margin-top:10px"></div>`;
+  const draw = () => {
+    const f = S.pf.toLowerCase();
+    const rows = d.params.filter(p => !p[4] && (!f || p[0].toLowerCase().includes(f) || String(p[1] ?? "").toLowerCase().includes(f)));
+    $("#plist").innerHTML = rows.slice(0, LIMIT).map(p => {
+      const i = p[0].lastIndexOf("."), pre = p[0].slice(0, i + 1), leaf = p[0].slice(i + 1);
+      const val = p[1] == null ? '<span class="faint">belum dibaca</span>' : p[1] === "" ? '<span class="faint">(kosong)</span>' : esc(p[1]);
+      return `<div class="prow ${p[3] ? "w" : ""}" data-p="${esc(p[0])}"><div class="pp" title="${esc(p[0])}"><span><span class="pre">${esc(pre)}</span>${esc(leaf)}</span></div><div class="pv" title="${p[3] ? "Klik untuk mengubah" : ""}">${val}</div><div class="pt">${esc(String(p[2]).replace(/^xsd:/, ""))}</div></div>`;
+    }).join("") || `<div class="empty"><b>Tidak ada parameter</b>${f ? "Coba kata kunci lain." : "Klik Sinkronkan untuk membaca parameter perangkat."}</div>`;
+    $("#pmore").textContent = rows.length > LIMIT ? `Menampilkan ${LIMIT} dari ${rows.length} — persempit filter untuk melihat sisanya.` : `${rows.length} parameter`;
+  };
+  draw();
+  $("#pf").oninput = e => { S.pf = e.target.value; draw(); };
+  $("#plist").onclick = e => {
+    const pv = e.target.closest(".prow.w .pv"); if (!pv || $("input", pv)) return;
+    const row = pv.parentElement, path = row.dataset.p, p = d.params.find(x => x[0] === path);
+    pv.innerHTML = `<input class="input mono" value="${esc(p[1] ?? "")}" spellcheck="false">`;
+    const inp = $("input", pv); inp.focus(); inp.select();
+    const restore = () => draw();
+    inp.onkeydown = async ev => {
+      if (ev.key === "Escape") { ev.stopPropagation(); restore(); }
+      if (ev.key === "Enter") { inp.disabled = true; await runTask({ name: "setParameterValues", parameterValues: [[path, inp.value, p[2]]] }, null, "Parameter diubah"); }
+    };
+    inp.onblur = () => setTimeout(() => { if (document.activeElement !== inp && !inp.disabled) restore(); }, 120);
+  };
+}
+
+function renderHistory() {
+  const d = S.dev;
+  const items = [
+    ...d.tasks.map(t => ({ ts: t.timestamp, html: `<div class="t">${when(t.timestamp)}</div><div class="d">${esc(TASKN[t.name] || t.name)}<small>${esc(taskDesc(t))}</small></div><span class="pill ${t.status}">${TSTAT[t.status] || t.status}</span>` })),
+    ...d.faults.map(f => ({ ts: f.timestamp, html: `<div class="t">${when(f.timestamp)}</div><div class="d">Fault ${esc(f.code)} · ${esc(f.channel)}<small>${esc(f.message)}${f.detail ? " — " + esc(f.detail) : ""}</small></div><span class="pill fault">Fault</span>` })),
+  ].sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts));
+  $("#dBody").innerHTML = items.length ? `<div class="hist">${items.map(i => `<div class="hrow">${i.html}</div>`).join("")}</div>` : `<div class="empty"><b>Belum ada riwayat</b>Task dan fault perangkat ini akan muncul di sini.</div>`;
+}
+function taskDesc(t) {
+  const p = t.payload || {};
+  if (t.fault) return `${t.fault.code || ""} ${t.fault.message || ""}`.trim();
+  if (p.parameterValues) return p.parameterValues.map(x => x[0].split(".").slice(-2).join(".") + (/(Pass|Key)/i.test(x[0]) ? " = ••••" : ` = ${x[1]}`)).join(", ");
+  if (p.parameterNames) return p.parameterNames.join(", ");
+  if (p.objectName) return p.objectName;
+  return "";
+}
+
+async function runTask(payload, btn, okMsg) {
+  const id = S.sel; busy(btn, true);
+  try {
+    const { status, data } = await api(`/devices/${encodeURIComponent(id)}/tasks`, { method: "POST", body: payload });
+    if (status === 200) toast(okMsg, "Perangkat sudah menerapkan perubahan.");
+    else if (data.status === "fault") toast("Ditolak perangkat", taskDesc(data), "err");
+    else toast("Masuk antrian", data.connectionRequestError ? `Summon gagal (${data.connectionRequestError}). Task dijalankan saat inform berikutnya.` : "Perangkat belum merespons; task dijalankan saat sesi berikutnya.", "wait");
+  } catch (err) { toast("Gagal", err.message, "err"); }
+  busy(btn, false);
+  if (S.sel === id) await openDrawer(id, true);
+  loadStats();
+}
+
+$$(".actions [data-act]").forEach(b => b.onclick = async () => {
+  const d = S.dev; if (!d) return;
+  const act = b.dataset.act, sn = `<span class="mono">${esc(d.serial)}</span>`;
+  if (act === "refresh") return runTask({ name: "refreshObject", objectName: "" }, b, "Parameter tersinkron");
+  if (act === "reboot") { if (await ask({ title: "Reboot perangkat?", body: `${sn} akan restart dan pelanggan offline ±1–2 menit.`, ok: "Reboot" })) runTask({ name: "reboot" }, b, "Perintah reboot diterima"); return; }
+  if (act === "factory") { if (await ask({ title: "Factory reset?", body: `Semua konfigurasi ${sn} (WiFi, PPPoE, VLAN) kembali ke bawaan pabrik. Ketik serial untuk konfirmasi.`, ok: "Factory reset", danger: true, typed: d.serial })) runTask({ name: "factoryReset" }, b, "Factory reset dikirim"); return; }
+  if (act === "delete") {
+    if (!await ask({ title: "Hapus dari ACS?", body: `${sn} beserta parameter, task, dan fault-nya dihapus dari database. Perangkat akan muncul lagi saat inform berikutnya.`, ok: "Hapus", danger: true })) return;
+    busy(b, true);
+    try { await api("/devices/" + encodeURIComponent(d.id), { method: "DELETE" }); toast("Perangkat dihapus", d.serial); closeDrawer(); loadDevices(true); loadStats(); } catch (err) { toast("Gagal menghapus", err.message, "err"); }
+    busy(b, false);
+  }
+});
+
+/* ---------- tasks + faults ---------- */
+function devLink(id) { const parts = String(id).split("-"); return `<button class="link mono" data-open="${esc(id)}">${esc(decodeURIComponent(parts[parts.length - 1] || id))}</button>`; }
+document.addEventListener("click", e => { const b = e.target.closest("[data-open]"); if (b) openDrawer(b.dataset.open); });
+async function loadTasks() {
+  const { data } = await api("/tasks");
+  $("#crumb").textContent = `${data.length} task terakhir`;
+  $("#taskRows").innerHTML = data.length ? data.map(t => `<tr style="cursor:default">
+    <td class="mono dim">${when(t.timestamp)}</td><td>${devLink(t.device)}</td><td>${esc(TASKN[t.name] || t.name)}</td>
+    <td><span class="pill ${t.status}">${TSTAT[t.status] || t.status}</span></td><td class="mono dim" style="max-width:360px" title="${esc(taskDesc(t))}">${esc(taskDesc(t)) || "—"}</td>
+    <td class="r">${t.status === "fault" ? `<button class="btn sm" data-retry="${t._id}">Ulangi</button> ` : ""}<button class="btn sm ghost danger" data-deltask="${t._id}">Hapus</button></td></tr>`).join("")
+    : `<tr><td colspan="6" class="empty"><b>Antrian kosong</b>Task dari UI atau NBI billing akan tercatat di sini.</td></tr>`;
+}
+$("#taskRows").addEventListener("click", async e => {
+  const r = e.target.closest("[data-retry]"), d = e.target.closest("[data-deltask]");
+  try {
+    if (r) { await api(`/tasks/${r.dataset.retry}/retry`, { method: "POST" }); toast("Task dijadwalkan ulang"); }
+    if (d) { await api(`/tasks/${d.dataset.deltask}`, { method: "DELETE" }); }
+    if (r || d) { loadTasks(); loadStats(); }
+  } catch (err) { toast("Gagal", err.message, "err"); }
+});
+async function loadFaults() {
+  const { data } = await api("/faults");
+  $("#crumb").textContent = `${data.length} fault`;
+  $("#faultRows").innerHTML = data.length ? data.map(f => `<tr style="cursor:default">
+    <td class="mono dim">${when(f.timestamp)}</td><td>${devLink(f.device)}</td><td class="mono">${esc(f.channel)}</td><td class="mono" style="color:var(--red)">${esc(f.code)}</td>
+    <td style="max-width:420px" title="${esc(f.detail)}">${esc(f.message)}${f.detail ? `<div class="sub mono">${esc(f.detail)}</div>` : ""}</td>
+    <td class="r"><button class="btn sm ghost danger" data-delfault="${f.id}">Hapus</button></td></tr>`).join("")
+    : `<tr><td colspan="6" class="empty"><b>Bersih</b>Tidak ada fault dari perangkat.</td></tr>`;
+}
+$("#faultRows").addEventListener("click", async e => {
+  const d = e.target.closest("[data-delfault]"); if (!d) return;
+  try { await api(`/faults/${d.dataset.delfault}`, { method: "DELETE" }); loadFaults(); loadStats(); } catch (err) { toast("Gagal", err.message, "err"); }
+});
+
+/* ---------- system ---------- */
+function portOf(l) { return String(l || "").split(":").pop(); }
+async function loadSystem() {
+  const m = S.me, s = S.stats || {};
+  const up = s.uptime != null ? dur(s.uptime) : "—";
+  const rows = [["Versi", "v" + m.version], ["Uptime proses", up], ["Database", m.db],
+    ["CWMP", m.listen.cwmp + (m.cwmpAuth ? " · basic auth" : "")], ["NBI", m.listen.nbi + (m.nbiAuth ? " · basic auth" : " · terbuka")], ["File server", m.listen.fs],
+    ["ACS URL dipaksa", m.acsUrl || "tidak"], ["Kredensial CR", m.crManaged ? "dikelola ACS" : "dari perangkat"], ["Periodic inform", m.informInterval ? m.informInterval + " dtk" : "bawaan perangkat"]];
+  $("#sysSpec").innerHTML = rows.map(([k, v]) => `<div><div class="label">${k}</div><div class="v" title="${esc(v)}">${esc(v)}</div></div>`).join("");
+  const host = `${location.protocol}//${location.hostname}:${portOf(m.listen.nbi)}`;
+  $("#nbiEx").innerHTML = esc(`# cari perangkat berdasarkan serial
+curl -s '${host}/devices/?query={"_deviceId._SerialNumber":"48575443ABCD1234"}&projection=_id,_lastInform'
+
+# ganti SSID + summon langsung (200 = selesai, 202 = antri)
+curl -s -X POST '${host}/devices/<id>/tasks?connection_request&timeout=3000' \\
+  -d '{"name":"setParameterValues","parameterValues":[["InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.SSID","PELANGGAN-01","xsd:string"]]}'
+
+# reboot
+curl -s -X POST '${host}/devices/<id>/tasks?connection_request' -d '{"name":"reboot"}'`).replace(/^(# .*)$/gm, "<b>$1</b>");
+}
+
+/* ---------- keyboard ---------- */
+let gPending = false;
+document.addEventListener("keydown", e => {
+  const typing = /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName);
+  if (e.key === "Escape" && !$("#dlg").open) { if (typing) document.activeElement.blur(); else closeDrawer(); return; }
+  if (typing || e.ctrlKey || e.metaKey || e.altKey || $("#app").hidden) return;
+  if (e.key === "/") { e.preventDefault(); if (S.view !== "devices") go("devices"); $("#q").focus(); return; }
+  if (gPending) { gPending = false; const v = { d: "devices", t: "tasks", f: "faults", s: "system" }[e.key]; if (v) go(v); return; }
+  if (e.key === "g") { gPending = true; setTimeout(() => gPending = false, 900); }
+});
+
+/* ---------- boot ---------- */
+let timer = null;
+async function boot() {
+  try {
+    const { data } = await api("/me"); S.me = data;
+  } catch (_) { showLogin(); return; }
+  $("#login").hidden = true; $("#app").hidden = false;
+  $$("[data-ver]").forEach(e => e.textContent = "v" + S.me.version);
+  $("#who").textContent = S.me.username; $("#avatar").textContent = S.me.username.slice(0, 2);
+  $("#ports").innerHTML = [["CWMP", S.me.listen.cwmp], ["NBI", S.me.listen.nbi], ["UI", S.me.listen.ui], ["FILE", S.me.listen.fs]]
+    .map(([k, v]) => `<div class="port"><span><i></i>${k}</span><span>:${esc(portOf(v))}</span></div>`).join("");
+  await loadStats(); go(S.view);
+  clearInterval(timer);
+  timer = setInterval(() => {
+    if (document.hidden || $("#app").hidden) return;
+    loadStats().catch(() => {});
+    if (S.view === "devices" && !document.activeElement.closest(".drawer")) loadDevices(true).catch(() => {});
+    if (S.view === "tasks") loadTasks().catch(() => {});
+  }, 15000);
+}
+fetch("/api/session", { credentials: "same-origin" }).then(r => r.json()).then(j => { $$("[data-ver]").forEach(e => e.textContent = "v" + j.version); j.auth ? boot() : showLogin(); }).catch(showLogin);
+</script>
+</body>
+</html>

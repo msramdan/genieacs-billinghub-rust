@@ -1,0 +1,36 @@
+# BillingHub ACS configuration. Copy to /etc/billinghub-acs/config.toml
+# Every key is optional; defaults are shown. Env vars BH_* override these values.
+
+db_path    = "/var/lib/billinghub-acs/acs.db"
+files_dir  = "/var/lib/billinghub-acs/files"
+cwmp_listen = "0.0.0.0:7547"   # ONT/CPE ACS URL: http://<domain>:7547
+nbi_listen  = "0.0.0.0:7557"   # GenieACS-compatible NBI for the billing app
+ui_listen   = "0.0.0.0:3000"   # admin dashboard
+fs_listen   = "0.0.0.0:7567"   # firmware files for Download
+fs_url      = ""               # public base URL of fs_listen, e.g. "http://acs.example.com:7567"
+
+admin_username = "admin"
+admin_password = "change-me"
+
+# NBI basic auth (empty = open, like GenieACS). Protect it with a firewall or set credentials.
+nbi_username = ""
+nbi_password = ""
+
+# CWMP basic auth required from CPEs (empty = none)
+cwmp_username = ""
+cwmp_password = ""
+
+# Provisioning pushed to every device on bootstrap / when these values change.
+acs_url = ""                    # force ManagementServer.URL (domain migration)
+cr_username = ""                # ConnectionRequestUsername the ACS will use to summon
+cr_password = ""
+periodic_inform_interval = 0    # seconds, 0 = leave device default
+
+refresh_on_bootstrap = true     # full parameter discovery on first contact
+summary_refresh_secs = 3600     # re-read DeviceInfo/WAN/WLAN/Hosts at most hourly
+session_timeout_secs = 30
+cr_timeout_ms = 5000
+task_wait_ms = 3000
+task_history_keep = 5000
+fault_keep_days = 7
+gpv_chunk = 200
