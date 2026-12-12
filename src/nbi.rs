@@ -6,7 +6,7 @@ use crate::tasks;
 use crate::util::{basic_auth_ok, parse_query, qget};
 use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, Request, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
@@ -27,21 +27,29 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/faults", get(list_faults))
         .route("/faults/{id}", delete(delete_fault))
         .route("/files", get(list_files))
+        .route("/files/", get(list_files))
         .route("/files/{name}", put(put_file).delete(delete_file))
-        .route("/presets", get(empty_list))
+        .route("/presets", get(list_presets))
+        .route("/presets/", get(list_presets))
+        .route("/presets/{name}", put(put_preset).delete(delete_preset))
+        .route("/virtual_parameters", get(list_vparams))
+        .route("/virtual_parameters/", get(list_vparams))
+        .route("/virtual_parameters/{name}", put(put_vparam).delete(delete_vparam))
         .route("/provisions", get(empty_list))
-        .route("/virtual_parameters", get(empty_list))
+        .route("/ping/{host}", get(ping))
         .route("/health", get(health))
+        .layer(axum::extract::DefaultBodyLimit::max(512 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(app.clone(), auth))
         .with_state(app)
 }
 
 async fn auth(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
-    if app.cfg.nbi_username.is_empty() {
+    let st = app.settings();
+    if st.nbi_username.is_empty() {
         return next.run(req).await;
     }
     let h = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
-    if basic_auth_ok(h, &app.cfg.nbi_username, &app.cfg.nbi_password) {
+    if basic_auth_ok(h, &st.nbi_username, &st.nbi_password) {
         next.run(req).await
     } else {
         (
@@ -61,7 +69,13 @@ fn err(code: StatusCode, msg: impl Into<String>) -> Response {
 pub fn search_devices(app: &App, q: &Value, projection: Option<&[String]>, sort: Option<&Value>, skip: usize, limit: Option<usize>) -> (usize, Vec<Value>) {
     let mut paths = Vec::new();
     query::referenced_paths(q, &mut paths);
-    let pmap = app.db.params_for_paths(&paths);
+    let mut pmap = app.db.params_for_paths(&paths);
+    let vp_names: Vec<String> =
+        paths.iter().filter_map(|p| p.strip_prefix(crate::rules::VP_ROOT)).map(|p| p.split('.').next().unwrap_or(p).to_string()).collect();
+    if !vp_names.is_empty() {
+        pmap.extend(crate::rules::vp_rows(app, &vp_names, None));
+    }
+    let want_vp = projection.map(|p| p.iter().any(|x| x.starts_with("VirtualParameters"))).unwrap_or(true);
     let mut devs: Vec<_> = app.db.list_devices().into_iter().filter(|d| query::eval(q, d, &pmap)).collect();
     if let Some(Value::Object(s)) = sort {
         if let Some((k, dir)) = s.iter().next() {
@@ -82,7 +96,10 @@ pub fn search_devices(app: &App, q: &Value, projection: Option<&[String]>, sort:
     let page = devs.into_iter().skip(skip).take(limit.unwrap_or(usize::MAX));
     let docs = page
         .map(|d| {
-            let params = app.db.get_params(&d.id);
+            let mut params = app.db.get_params(&d.id);
+            if want_vp {
+                params.extend(crate::rules::vp_rows(app, &[], Some(&d.id)).into_values());
+            }
             query::device_doc(&d, &params, projection)
         })
         .collect();
@@ -189,8 +206,16 @@ async fn list_faults(State(app): State<Arc<App>>, RawQuery(raw): RawQuery) -> Re
     Json(list).into_response()
 }
 
-async fn delete_fault(State(app): State<Arc<App>>, Path(id): Path<i64>) -> Response {
-    if app.db.delete_fault(id) { StatusCode::OK.into_response() } else { err(StatusCode::NOT_FOUND, "fault not found") }
+/// Accepts our numeric id or the GenieACS form `<deviceId>:<channel>`.
+async fn delete_fault(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
+    let ok = match id.parse::<i64>() {
+        Ok(n) => app.db.delete_fault(n),
+        Err(_) => match id.rsplit_once(':') {
+            Some((dev, ch)) => app.db.delete_faults_of(dev, Some(ch)) > 0,
+            None => app.db.delete_faults_of(&id, None) > 0,
+        },
+    };
+    if ok { StatusCode::OK.into_response() } else { err(StatusCode::NOT_FOUND, "fault not found") }
 }
 
 pub fn safe_name(name: &str) -> Option<&str> {
@@ -198,34 +223,151 @@ pub fn safe_name(name: &str) -> Option<&str> {
     ok.then_some(name)
 }
 
-async fn list_files(State(app): State<Arc<App>>) -> Response {
+/// Files known to the file server, with GenieACS-style metadata.
+pub fn files_json(app: &App) -> Vec<Value> {
+    let meta: std::collections::HashMap<String, (i64, String, String, String, String, i64)> =
+        app.db.list_files().into_iter().map(|f| (f.0, (f.1, f.2, f.3, f.4, f.5, f.6))).collect();
     let mut out = Vec::new();
     if let Ok(rd) = std::fs::read_dir(&app.cfg.files_dir) {
         for e in rd.flatten() {
-            if let Ok(m) = e.metadata() {
-                if m.is_file() {
-                    out.push(json!({"_id": e.file_name().to_string_lossy(), "length": m.len()}));
-                }
+            let Ok(m) = e.metadata() else { continue };
+            if !m.is_file() {
+                continue;
             }
+            let name = e.file_name().to_string_lossy().to_string();
+            let (_, ft, oui, pc, ver, up) = meta.get(&name).cloned().unwrap_or_default();
+            let uploaded = if up > 0 { up } else { m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0) };
+            out.push(json!({
+                "_id": name, "length": m.len(), "uploadDate": crate::util::iso(uploaded),
+                "metadata": {"fileType": ft, "oui": oui, "productClass": pc, "version": ver},
+                "url": if app.cfg.fs_url.is_empty() { Value::Null } else { json!(format!("{}/{}", app.cfg.fs_url.trim_end_matches('/'), crate::util::encode_component(&name))) },
+            }));
         }
     }
-    Json(out).into_response()
+    out.sort_by(|a, b| b["uploadDate"].as_str().cmp(&a["uploadDate"].as_str()));
+    out
 }
 
-async fn put_file(State(app): State<Arc<App>>, Path(name): Path<String>, body: Bytes) -> Response {
-    let Some(n) = safe_name(&name) else { return err(StatusCode::BAD_REQUEST, "invalid file name") };
+/// Write a file plus metadata taken from the fileType/oui/productClass/version headers.
+pub async fn store_file(app: &App, name: &str, body: &[u8], headers: &HeaderMap) -> Result<(), Response> {
+    let Some(n) = safe_name(name) else { return Err(err(StatusCode::BAD_REQUEST, "invalid file name")) };
+    if body.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "empty file"));
+    }
+    let h = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).map(|s| crate::util::url_decode(s.trim())).unwrap_or_default();
+    let _ = tokio::fs::create_dir_all(&app.cfg.files_dir).await;
     let path = std::path::Path::new(&app.cfg.files_dir).join(n);
-    match tokio::fs::write(&path, &body).await {
+    let tmp = path.with_extension("uploading");
+    tokio::fs::write(&tmp, body).await.map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    tokio::fs::rename(&tmp, &path).await.map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let ft = match h("fileType") {
+        t if t.is_empty() => "1 Firmware Upgrade Image".to_string(),
+        t => t,
+    };
+    app.db.upsert_file(n, body.len() as i64, &ft, &h("oui"), &h("productClass"), &h("version"));
+    Ok(())
+}
+
+pub async fn remove_file(app: &App, name: &str) -> Result<(), Response> {
+    let Some(n) = safe_name(name) else { return Err(err(StatusCode::BAD_REQUEST, "invalid file name")) };
+    app.db.delete_file_meta(n);
+    tokio::fs::remove_file(std::path::Path::new(&app.cfg.files_dir).join(n)).await.map_err(|_| err(StatusCode::NOT_FOUND, "file not found"))
+}
+
+async fn list_files(State(app): State<Arc<App>>) -> Response {
+    Json(files_json(&app)).into_response()
+}
+
+async fn put_file(State(app): State<Arc<App>>, Path(name): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
+    match store_file(&app, &name, &body, &headers).await {
         Ok(()) => StatusCode::OK.into_response(),
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(r) => r,
     }
 }
 
 async fn delete_file(State(app): State<Arc<App>>, Path(name): Path<String>) -> Response {
-    let Some(n) = safe_name(&name) else { return err(StatusCode::BAD_REQUEST, "invalid file name") };
-    match tokio::fs::remove_file(std::path::Path::new(&app.cfg.files_dir).join(n)).await {
+    match remove_file(&app, &name).await {
         Ok(()) => StatusCode::OK.into_response(),
-        Err(_) => err(StatusCode::NOT_FOUND, "file not found"),
+        Err(r) => r,
+    }
+}
+
+// presets + virtual parameters, GenieACS-shaped
+
+async fn list_presets(State(app): State<Arc<App>>) -> Response {
+    let out: Vec<Value> = crate::rules::presets(&app)
+        .into_iter()
+        .map(|(n, p)| {
+            let configurations: Vec<Value> = p
+                .actions
+                .iter()
+                .map(|a| match a {
+                    crate::rules::Action::Value { name, value, .. } => json!({"type": "value", "name": name, "value": value}),
+                    crate::rules::Action::Refresh { name } => json!({"type": "refresh", "name": name}),
+                    crate::rules::Action::Tag { name } => json!({"type": "add_tag", "tag": name}),
+                    crate::rules::Action::Untag { name } => json!({"type": "delete_tag", "tag": name}),
+                })
+                .collect();
+            json!({
+                "_id": n, "weight": p.weight, "enabled": p.enabled, "description": p.description,
+                "precondition": p.precondition.to_string(),
+                "events": p.events.iter().map(|e| (e.clone(), json!(true))).collect::<serde_json::Map<_, _>>(),
+                "configurations": configurations,
+            })
+        })
+        .collect();
+    Json(out).into_response()
+}
+
+async fn put_preset(State(app): State<Arc<App>>, Path(name): Path<String>, body: Bytes) -> Response {
+    match crate::rules::put_preset(&app, &name, &body) {
+        Ok(()) => StatusCode::OK.into_response(),
+        Err(e) => err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn delete_preset(State(app): State<Arc<App>>, Path(name): Path<String>) -> Response {
+    if app.db.delete_rule("preset", &name) { StatusCode::OK.into_response() } else { err(StatusCode::NOT_FOUND, "preset not found") }
+}
+
+async fn list_vparams(State(app): State<Arc<App>>) -> Response {
+    let out: Vec<Value> = crate::rules::vparams(&app)
+        .into_iter()
+        .map(|(n, d)| json!({"_id": n, "description": d.description, "read": d.read, "write": d.write, "ignore": d.ignore}))
+        .collect();
+    Json(out).into_response()
+}
+
+async fn put_vparam(State(app): State<Arc<App>>, Path(name): Path<String>, body: Bytes) -> Response {
+    match crate::rules::put_vparam(&app, &name, &body) {
+        Ok(()) => StatusCode::OK.into_response(),
+        Err(e) => err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn delete_vparam(State(app): State<Arc<App>>, Path(name): Path<String>) -> Response {
+    if app.db.delete_rule("vparam", &name) { StatusCode::OK.into_response() } else { err(StatusCode::NOT_FOUND, "virtual parameter not found") }
+}
+
+/// GenieACS-compatible /ping/{host}: runs the system ping (3 probes).
+async fn ping(Path(host): Path<String>) -> Response {
+    let valid = !host.is_empty() && host.len() <= 253 && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':')) && !host.starts_with('-');
+    if !valid {
+        return err(StatusCode::BAD_REQUEST, "invalid host");
+    }
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        tokio::process::Command::new("ping").args(["-c", "3", "-W", "1", &host]).output(),
+    )
+    .await;
+    match out {
+        Ok(Ok(o)) => {
+            let text = String::from_utf8_lossy(&o.stdout).to_string();
+            let code = if o.status.success() { StatusCode::OK } else { StatusCode::NOT_FOUND };
+            (code, text).into_response()
+        }
+        Ok(Err(e)) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("ping unavailable: {e}")),
+        Err(_) => err(StatusCode::GATEWAY_TIMEOUT, "ping timed out"),
     }
 }
 

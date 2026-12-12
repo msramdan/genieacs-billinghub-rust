@@ -81,18 +81,38 @@ impl SimCpe {
         s(&mut c, &format!("{wan}ConnectionStatus"), "Connected", "string", false);
         s(&mut c, &format!("{wan}ExternalIPAddress"), &format!("10.200.{}.{}", idx / 250, idx % 250 + 2), "string", false);
         s(&mut c, &format!("{wan}X_HW_VLAN"), "100", "unsignedInt", true);
+        s(&mut c, &format!("{wan}Name"), "2_INTERNET_R_VID_100", "string", true);
+        s(&mut c, &format!("{wan}ConnectionType"), "IP_Routed", "string", true);
+        s(&mut c, &format!("{wan}NATEnabled"), "true", "boolean", true);
+        s(&mut c, &format!("{wan}MACAddress"), &format!("e0:24:{:02x}:{:02x}:00:01", idx / 256 % 256, idx % 256), "string", false);
+        let mgmt = "WANDevice.1.WANConnectionDevice.2.WANIPConnection.1.";
+        s(&mut c, &format!("{mgmt}Enable"), "true", "boolean", true);
+        s(&mut c, &format!("{mgmt}Name"), "1_TR069_R_VID_200", "string", true);
+        s(&mut c, &format!("{mgmt}ConnectionType"), "IP_Routed", "string", true);
+        s(&mut c, &format!("{mgmt}AddressingType"), "DHCP", "string", true);
+        s(&mut c, &format!("{mgmt}ConnectionStatus"), "Connected", "string", false);
+        s(&mut c, &format!("{mgmt}ExternalIPAddress"), &format!("172.16.{}.{}", idx / 250, idx % 250 + 2), "string", false);
+        s(&mut c, &format!("{mgmt}NATEnabled"), "false", "boolean", true);
+        s(&mut c, &format!("{mgmt}X_HW_VLAN"), "200", "unsignedInt", true);
         for (i, band) in [(1, "2.4G"), (5, "5G")] {
             let w = format!("LANDevice.1.WLANConfiguration.{i}.");
             s(&mut c, &format!("{w}Enable"), "true", "boolean", true);
             s(&mut c, &format!("{w}SSID"), &format!("WIFI-{serial}-{band}"), "string", true);
             s(&mut c, &format!("{w}KeyPassphrase"), "", "string", true);
             s(&mut c, &format!("{w}Channel"), if i == 1 { "6" } else { "36" }, "unsignedInt", true);
-            s(&mut c, &format!("{w}TotalAssociations"), "2", "unsignedInt", false);
+            s(&mut c, &format!("{w}TotalAssociations"), &((idx * 7 + i) % 9).to_string(), "unsignedInt", false);
         }
-        s(&mut c, "LANDevice.1.Hosts.HostNumberOfEntries", "1", "unsignedInt", false);
-        s(&mut c, "LANDevice.1.Hosts.Host.1.HostName", "android-phone", "string", false);
-        s(&mut c, "LANDevice.1.Hosts.Host.1.IPAddress", "192.168.100.10", "string", false);
-        s(&mut c, "LANDevice.1.Hosts.Host.1.MACAddress", "aa:bb:cc:00:00:01", "string", false);
+        let hosts = [("android-phone", "WiFi"), ("LAPTOP-KASIR", "Ethernet"), ("iPhone", "WiFi")];
+        let nh = 1 + idx % 3;
+        s(&mut c, "LANDevice.1.Hosts.HostNumberOfEntries", &nh.to_string(), "unsignedInt", false);
+        for (h, (name, iface)) in hosts.iter().enumerate().take(nh) {
+            let p = format!("LANDevice.1.Hosts.Host.{}.", h + 1);
+            s(&mut c, &format!("{p}HostName"), name, "string", false);
+            s(&mut c, &format!("{p}IPAddress"), &format!("192.168.100.{}", 10 + h), "string", false);
+            s(&mut c, &format!("{p}MACAddress"), &format!("aa:bb:cc:{:02x}:00:{:02x}", idx % 256, h + 1), "string", false);
+            s(&mut c, &format!("{p}InterfaceType"), iface, "string", false);
+            s(&mut c, &format!("{p}Active"), "true", "boolean", false);
+        }
         c
     }
 
@@ -282,29 +302,50 @@ impl SimCpe {
             }
             "AddObject" => {
                 let obj = find(m, "ObjectName");
-                let depth = obj.matches('.').count();
-                let mut max = 0u32;
-                let mut template: Vec<(String, (String, String, bool))> = Vec::new();
-                for (k, v) in self.params.iter().filter(|(k, _)| k.starts_with(&obj)) {
-                    let rest = &k[obj.len()..];
-                    if let Some((inst, sub)) = rest.split_once('.') {
-                        if let Ok(n) = inst.parse::<u32>() {
-                            max = max.max(n);
-                            if n == 1 && k.matches('.').count() > depth {
-                                template.push((sub.to_string(), v.clone()));
+                let og: Vec<&str> = obj.trim_end_matches('.').split('.').collect();
+                // direct leaves of any existing instance of the same object type (numbers act as wildcards)
+                let matches = |k: &str| -> Option<(bool, u32, String)> {
+                    let ks: Vec<&str> = k.split('.').collect();
+                    if ks.len() != og.len() + 2 {
+                        return None;
+                    }
+                    let mut same_parent = true;
+                    for (a, b) in og.iter().zip(&ks) {
+                        if a != b {
+                            if a.parse::<u32>().is_ok() && b.parse::<u32>().is_ok() {
+                                same_parent = false;
+                            } else {
+                                return None;
                             }
                         }
                     }
+                    let inst = ks[og.len()].parse().ok()?;
+                    Some((same_parent, inst, ks[og.len() + 1].to_string()))
+                };
+                let mut max = 0u32;
+                let mut template: std::collections::BTreeMap<String, (String, bool)> = Default::default();
+                for (k, v) in &self.params {
+                    if let Some((same, inst, leaf)) = matches(k) {
+                        if same {
+                            max = max.max(inst);
+                        }
+                        template.entry(leaf).or_insert((v.1.clone(), v.2));
+                    }
                 }
-                if max == 0 && template.is_empty() && !self.objects().contains(&obj) {
+                if template.is_empty() && !self.objects().contains(&obj) {
                     return Self::fault(&id, 9005, "Invalid parameter name");
                 }
-                let n = max + 1;
+                let n = max.max(self.params.keys().filter_map(|k| k.strip_prefix(&obj)?.split('.').next()?.parse::<u32>().ok()).max().unwrap_or(0)) + 1;
                 if template.is_empty() {
-                    template.push(("Enable".into(), ("false".into(), "xsd:boolean".into(), true)));
+                    template.insert("Enable".into(), ("xsd:boolean".into(), true));
                 }
-                for (sub, (_, t, w)) in template {
-                    self.params.insert(format!("{obj}{n}.{sub}"), (String::new(), t, w));
+                for (leaf, (t, w)) in template {
+                    let v = match t.as_str() {
+                        "xsd:boolean" => "false",
+                        "xsd:unsignedInt" | "xsd:int" => "0",
+                        _ => "",
+                    };
+                    self.params.insert(format!("{obj}{n}.{leaf}"), (v.to_string(), t, w));
                 }
                 envelope(NS, &id, &format!("<cwmp:AddObjectResponse><InstanceNumber>{n}</InstanceNumber><Status>0</Status></cwmp:AddObjectResponse>"))
             }

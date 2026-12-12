@@ -15,7 +15,8 @@ pub struct Config {
     /// Public base URL of the FS listener, used in Download RPCs (e.g. http://acs.example.com:7567).
     pub fs_url: String,
 
-    /// Admin UI login.
+    /// First admin account, created when the user table is empty. Afterwards users are
+    /// managed from the UI (Pengguna page).
     pub admin_username: String,
     pub admin_password: String,
 
@@ -147,39 +148,6 @@ impl Config {
                 self.periodic_inform_interval = n;
             }
         }
-    }
-
-    /// Fingerprint of the provisioning values; devices are re-provisioned when it changes.
-    pub fn provision_hash(&self) -> String {
-        if self.cr_username.is_empty() && self.acs_url.is_empty() && self.periodic_inform_interval == 0 {
-            return String::new();
-        }
-        crate::util::md5_hex(&format!(
-            "{}|{}|{}|{}",
-            self.acs_url, self.cr_username, self.cr_password, self.periodic_inform_interval
-        ))
-    }
-
-    /// (name, value, type) set on bootstrap / when provisioning values change.
-    pub fn provision_values(&self, root: &str) -> Vec<(String, String, String)> {
-        let mut v = Vec::new();
-        let ms = format!("{root}ManagementServer.");
-        if !self.cr_username.is_empty() {
-            v.push((format!("{ms}ConnectionRequestUsername"), self.cr_username.clone(), "xsd:string".into()));
-            v.push((format!("{ms}ConnectionRequestPassword"), self.cr_password.clone(), "xsd:string".into()));
-        }
-        if self.periodic_inform_interval > 0 {
-            v.push((format!("{ms}PeriodicInformEnable"), "true".into(), "xsd:boolean".into()));
-            v.push((
-                format!("{ms}PeriodicInformInterval"),
-                self.periodic_inform_interval.to_string(),
-                "xsd:unsignedInt".into(),
-            ));
-        }
-        if !self.acs_url.is_empty() {
-            v.push((format!("{ms}URL"), self.acs_url.clone(), "xsd:string".into()));
-        }
-        v
     }
 
     pub fn summary_prefixes(&self, root: &str) -> Vec<String> {

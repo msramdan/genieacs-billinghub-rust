@@ -36,6 +36,7 @@ pub enum Purpose {
     Discovery,
     Summary,
     Provision,
+    Preset,
 }
 
 #[derive(Debug, Clone)]
@@ -47,11 +48,13 @@ pub struct Step {
     pub purpose: Purpose,
     /// addObject: parameter values (relative to the new instance) to set afterwards.
     pub follow: Option<Vec<(String, String, String)>>,
+    /// addObject: a child object to add inside the new instance (relative name, values for it).
+    pub nested: Option<(String, Option<Vec<(String, String, String)>>)>,
 }
 
 impl Step {
     pub fn new(rpc: Rpc, purpose: Purpose) -> Self {
-        Self { rpc, task_id: None, last: false, purpose, follow: None }
+        Self { rpc, task_id: None, last: false, purpose, follow: None, nested: None }
     }
 }
 
@@ -101,9 +104,10 @@ async fn handle(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !app.cfg.cwmp_username.is_empty() {
+    let st = app.settings();
+    if !st.cwmp_username.is_empty() {
         let h = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
-        if !basic_auth_ok(h, &app.cfg.cwmp_username, &app.cfg.cwmp_password) {
+        if !basic_auth_ok(h, &st.cwmp_username, &st.cwmp_password) {
             return (
                 StatusCode::UNAUTHORIZED,
                 [(header::WWW_AUTHENTICATE, "Basic realm=\"BillingHub ACS\"")],
@@ -189,16 +193,19 @@ fn start_session(
     };
 
     // 1. provisioning (connection-request credentials, inform interval, ACS URL)
-    let ph = app.cfg.provision_hash();
+    let ph = app.settings().provision_hash();
     if !ph.is_empty() && (is_new || bootstrap || dev.provisioned != ph) {
-        let vals = app.cfg.provision_values(root);
+        let vals = app.settings().provision_values(root);
         if !vals.is_empty() {
             s.queue.push_back(Step::new(Rpc::Spv(vals), Purpose::Provision));
         }
     }
-    // 2. queued tasks (NBI / UI)
+    // 2. presets matching this inform
+    let preset = crate::rules::preset_steps(app, &id, &inf.events);
+    s.queue.extend(preset);
+    // 3. queued tasks (NBI / UI)
     load_pending_tasks(app, &mut s);
-    // 3. full discovery on first contact / bootstrap, otherwise periodic summary refresh
+    // 4. full discovery on first contact / bootstrap, otherwise periodic summary refresh
     if app.cfg.refresh_on_bootstrap && (is_new || bootstrap) {
         s.queue.push_back(Step::new(Rpc::Gpn { path: root.to_string(), next_level: false }, Purpose::Discovery));
         app.db.set_last_summary(&id, now);
@@ -308,6 +315,7 @@ fn on_response(app: &Arc<App>, s: &mut Session, msg: CpeMsg) {
                         last: step.last && i == n - 1,
                         purpose: step.purpose.clone(),
                         follow: None,
+                        nested: None,
                     });
                 }
                 done = false;
@@ -316,27 +324,33 @@ fn on_response(app: &Arc<App>, s: &mut Session, msg: CpeMsg) {
         (CpeMsg::SpvResponse(_), Rpc::Spv(vals)) => {
             app.db.upsert_values(&s.device_id, vals, now);
             if step.purpose == Purpose::Provision {
-                app.db.set_provisioned(&s.device_id, &app.cfg.provision_hash());
+                app.db.set_provisioned(&s.device_id, &app.settings().provision_hash());
             }
         }
         (CpeMsg::AddObjectResponse { instance }, Rpc::Add(obj)) => {
             let new_path = format!("{obj}{instance}.");
+            let mk = |rpc: Rpc| Step { rpc, task_id: step.task_id, last: false, purpose: step.purpose.clone(), follow: None, nested: None };
             let mut front = Vec::new();
             if let Some(vals) = step.follow.as_ref().filter(|v| !v.is_empty()) {
-                front.push(Rpc::Spv(
+                front.push(mk(Rpc::Spv(
                     vals.iter().map(|(n, v, t)| (format!("{new_path}{n}"), v.clone(), t.clone())).collect(),
-                ));
+                )));
             }
-            front.push(Rpc::Gpn { path: new_path, next_level: false });
-            let n = front.len();
-            for (i, r) in front.into_iter().enumerate().rev() {
-                s.queue.push_front(Step {
-                    rpc: r,
-                    task_id: step.task_id,
-                    last: step.last && i == n - 1,
-                    purpose: step.purpose.clone(),
-                    follow: None,
-                });
+            if let Some((child, vals)) = &step.nested {
+                let mut c = child.trim_start_matches('.').to_string();
+                if !c.ends_with('.') {
+                    c.push('.');
+                }
+                let mut st = mk(Rpc::Add(format!("{new_path}{c}")));
+                st.follow = vals.clone();
+                front.push(st);
+            }
+            front.push(mk(Rpc::Gpn { path: new_path, next_level: false }));
+            if let Some(l) = front.last_mut() {
+                l.last = step.last;
+            }
+            for st in front.into_iter().rev() {
+                s.queue.push_front(st);
             }
             done = false;
         }
@@ -356,6 +370,7 @@ fn on_fault(app: &Arc<App>, s: &mut Session, code: &str, message: &str, detail: 
         Some(Purpose::Discovery) => "discovery",
         Some(Purpose::Summary) => "summary",
         Some(Purpose::Provision) => "provision",
+        Some(Purpose::Preset) => "preset",
         None => "session",
     };
     tracing::warn!(device = %s.device_id, channel, code, message, "CPE fault");
@@ -363,7 +378,7 @@ fn on_fault(app: &Arc<App>, s: &mut Session, code: &str, message: &str, detail: 
     if let Some(st) = step {
         if st.purpose == Purpose::Provision {
             // don't retry a rejected provisioning on every inform; next bootstrap retries
-            app.db.set_provisioned(&s.device_id, &app.cfg.provision_hash());
+            app.db.set_provisioned(&s.device_id, &app.settings().provision_hash());
         }
         if let Some(t) = st.task_id {
             app.db.set_task_status(t, "fault", Some(&json!({"code": code, "message": message, "detail": detail})));

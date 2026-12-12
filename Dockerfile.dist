@@ -1,0 +1,16 @@
+# Image from prebuilt release binaries (dist/), so ARM images need no emulated compile.
+#   ./deploy/build-release.sh
+#   docker buildx build --platform linux/arm64 -f Dockerfile.dist -t billinghub-acs:arm64 --load .
+FROM alpine:3.20
+ARG TARGETARCH
+ARG TARGETVARIANT
+RUN apk add --no-cache iputils tzdata && adduser -D -h /data bhacs && mkdir -p /data/files && chown -R bhacs /data
+COPY dist/ /tmp/dist/
+RUN set -e; case "$TARGETARCH$TARGETVARIANT" in amd64) a=x86_64;; arm64) a=aarch64;; armv7) a=armv7;; *) echo "unsupported $TARGETARCH"; exit 1;; esac; \
+    f=$(ls /tmp/dist/billinghub-acs-*-$a.tar.gz | head -1); tar -xzf "$f" -C /tmp; \
+    install -m 755 /tmp/billinghub-acs-*-$a/billinghub-acs /tmp/billinghub-acs-*-$a/cpe-sim /usr/local/bin/; rm -rf /tmp/dist /tmp/billinghub-acs-*
+USER bhacs
+ENV BH_DB_PATH=/data/acs.db BH_FILES_DIR=/data/files TZ=Asia/Jakarta
+EXPOSE 7547 7557 3000 7567
+VOLUME /data
+ENTRYPOINT ["billinghub-acs"]

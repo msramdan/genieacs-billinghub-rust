@@ -9,6 +9,7 @@ ui_listen   = "0.0.0.0:3000"   # admin dashboard
 fs_listen   = "0.0.0.0:7567"   # firmware files for Download
 fs_url      = ""               # public base URL of fs_listen, e.g. "http://acs.example.com:7567"
 
+# First admin account, created only while the user table is empty (manage users in the UI afterwards)
 admin_username = "admin"
 admin_password = "change-me"
 

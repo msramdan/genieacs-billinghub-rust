@@ -79,9 +79,25 @@ fn obj_path(p: &Value) -> anyhow::Result<String> {
     Ok(o)
 }
 
+/// Replace VirtualParameters.x names by the concrete parameters behind them.
+fn expand_virtual(app: &App, device_id: &str, names: Vec<String>) -> Vec<String> {
+    let (vp, mut real): (Vec<String>, Vec<String>) = names.into_iter().partition(|n| n.starts_with("VirtualParameters"));
+    if !vp.is_empty() {
+        let wanted: Vec<String> = vp
+            .iter()
+            .map(|n| n.trim_start_matches("VirtualParameters").trim_matches('.').to_string())
+            .filter(|n| !n.is_empty())
+            .collect();
+        real.extend(crate::rules::expand_get(app, device_id, &wanted));
+    }
+    real.sort();
+    real.dedup();
+    real
+}
+
 pub fn to_steps(app: &App, root: &str, t: &TaskRow) -> anyhow::Result<Vec<Step>> {
     let p = &t.payload;
-    let mk = |rpc: Rpc| Step { rpc, task_id: Some(t.id), last: false, purpose: Purpose::Task, follow: None };
+    let mk = |rpc: Rpc| Step { rpc, task_id: Some(t.id), last: false, purpose: Purpose::Task, follow: None, nested: None };
     let mut steps: Vec<Step> = match t.name.as_str() {
         "getParameterValues" => {
             let names: Vec<String> = p
@@ -94,12 +110,23 @@ pub fn to_steps(app: &App, root: &str, t: &TaskRow) -> anyhow::Result<Vec<Step>>
             if names.is_empty() {
                 bail!("parameterNames is empty");
             }
+            let names = expand_virtual(app, &t.device_id, names);
+            if names.is_empty() {
+                bail!("no concrete parameters for the requested virtual parameters (refresh the device first)");
+            }
             names.chunks(app.cfg.gpv_chunk.max(1)).map(|c| mk(Rpc::Gpv(c.to_vec()))).collect()
         }
         "refreshObject" => {
             let o = p.get("objectName").and_then(|v| v.as_str()).unwrap_or("");
             if o.is_empty() {
                 vec![mk(Rpc::Gpn { path: root.to_string(), next_level: false })]
+            } else if o.starts_with("VirtualParameters") {
+                let vp = o.trim_start_matches("VirtualParameters").trim_matches('.');
+                let names = crate::rules::expand_get(app, &t.device_id, &if vp.is_empty() { vec![] } else { vec![vp.to_string()] });
+                if names.is_empty() {
+                    bail!("no concrete parameters behind {o}");
+                }
+                names.chunks(app.cfg.gpv_chunk.max(1)).map(|c| mk(Rpc::Gpv(c.to_vec()))).collect()
             } else if app.db.get_param(&t.device_id, o).map(|x| !x.object).unwrap_or(false) {
                 vec![mk(Rpc::Gpv(vec![o.to_string()]))]
             } else {
@@ -110,7 +137,16 @@ pub fn to_steps(app: &App, root: &str, t: &TaskRow) -> anyhow::Result<Vec<Step>>
                 vec![mk(Rpc::Gpn { path, next_level: false })]
             }
         }
-        "setParameterValues" => vec![mk(Rpc::Spv(parse_values(app, &t.device_id, p.get("parameterValues"), "")?))],
+        "setParameterValues" => {
+            let mut vals = Vec::new();
+            for (n, v, ty) in parse_values(app, &t.device_id, p.get("parameterValues"), "")? {
+                match n.strip_prefix(crate::rules::VP_ROOT) {
+                    Some(vp) => vals.extend(crate::rules::expand_set(app, &t.device_id, vp, &v, &ty)?),
+                    None => vals.push((n, v, ty)),
+                }
+            }
+            vec![mk(Rpc::Spv(vals))]
+        }
         "addObject" => {
             let o = obj_path(p)?;
             let follow = match p.get("parameterValues") {
@@ -121,6 +157,19 @@ pub fn to_steps(app: &App, root: &str, t: &TaskRow) -> anyhow::Result<Vec<Step>>
             };
             let mut s = mk(Rpc::Add(o));
             s.follow = follow;
+            // {"then": {"objectName": "WANPPPConnection", "parameterValues": [...]}} adds a child
+            // object inside the new instance (e.g. a complete new WAN in one task)
+            if let Some(then) = p.get("then") {
+                let child = then.get("objectName").and_then(|v| v.as_str()).filter(|c| !c.is_empty()).ok_or_else(|| anyhow!("then.objectName required"))?;
+                let vals = match then.get("parameterValues") {
+                    Some(v) if v.as_array().map(|a| !a.is_empty()).unwrap_or(false) => {
+                        // prefix that matches no stored path: types come from the explicit type or the JSON value
+                        Some(parse_values(app, &t.device_id, Some(v), "\u{0}")?)
+                    }
+                    _ => None,
+                };
+                s.nested = Some((child.to_string(), vals));
+            }
             vec![s]
         }
         "deleteObject" => vec![mk(Rpc::Del(obj_path(p)?))],
@@ -148,8 +197,11 @@ pub fn to_steps(app: &App, root: &str, t: &TaskRow) -> anyhow::Result<Vec<Step>>
                 file_type: p
                     .get("fileType")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("1 Firmware Upgrade Image")
-                    .to_string(),
+                    .map(String::from)
+                    .or_else(|| {
+                        app.db.list_files().into_iter().find(|f| f.0 == file).map(|f| f.2).filter(|t| !t.is_empty())
+                    })
+                    .unwrap_or_else(|| "1 Firmware Upgrade Image".into()),
                 url,
                 size,
                 target: p.get("targetFileName").and_then(|v| v.as_str()).unwrap_or("").to_string(),
@@ -166,8 +218,9 @@ pub fn to_steps(app: &App, root: &str, t: &TaskRow) -> anyhow::Result<Vec<Step>>
 /// Credentials used to summon a device: the provisioned ones from config, else whatever the
 /// CPE reported for ConnectionRequestUsername/Password.
 pub fn cr_credentials(app: &App, dev: &DeviceRow) -> (String, String) {
-    if !app.cfg.cr_username.is_empty() {
-        return (app.cfg.cr_username.clone(), app.cfg.cr_password.clone());
+    let st = app.settings();
+    if !st.cr_username.is_empty() {
+        return (st.cr_username, st.cr_password);
     }
     let ms = format!("{}ManagementServer.", dev.root);
     let g = |k: &str| app.db.get_param(&dev.id, &format!("{ms}{k}")).and_then(|p| p.value).unwrap_or_default();

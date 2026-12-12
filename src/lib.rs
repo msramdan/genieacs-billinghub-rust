@@ -9,6 +9,7 @@
 //! Storage is a single SQLite file (WAL mode). No MongoDB / Node.js required.
 
 pub mod app;
+pub mod auth;
 pub mod config;
 pub mod cr;
 pub mod cwmp;
@@ -16,6 +17,8 @@ pub mod db;
 pub mod fs;
 pub mod nbi;
 pub mod query;
+pub mod rules;
+pub mod settings;
 pub mod sim;
 pub mod soap;
 pub mod tasks;

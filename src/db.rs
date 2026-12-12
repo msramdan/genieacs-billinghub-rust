@@ -129,7 +129,71 @@ CREATE TABLE IF NOT EXISTS faults(
   ts INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS faults_dev ON faults(device_id);
+CREATE TABLE IF NOT EXISTS users(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  password_hash TEXT NOT NULL,
+  role TEXT NOT NULL,
+  disabled INTEGER NOT NULL DEFAULT 0,
+  created INTEGER NOT NULL,
+  last_login INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS rules(kind TEXT NOT NULL, name TEXT NOT NULL, def TEXT NOT NULL, PRIMARY KEY(kind, name));
+CREATE TABLE IF NOT EXISTS files(
+  name TEXT PRIMARY KEY,
+  length INTEGER NOT NULL,
+  file_type TEXT NOT NULL DEFAULT '',
+  oui TEXT NOT NULL DEFAULT '',
+  product_class TEXT NOT NULL DEFAULT '',
+  version TEXT NOT NULL DEFAULT '',
+  uploaded INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS audit(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts INTEGER NOT NULL,
+  username TEXT NOT NULL,
+  action TEXT NOT NULL,
+  target TEXT NOT NULL DEFAULT '',
+  detail TEXT NOT NULL DEFAULT ''
+);
 "#;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct UserRow {
+    pub id: i64,
+    pub username: String,
+    #[serde(skip)]
+    pub password_hash: String,
+    pub role: String,
+    pub disabled: bool,
+    pub created: i64,
+    pub last_login: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AuditRow {
+    pub id: i64,
+    pub ts: i64,
+    pub username: String,
+    pub action: String,
+    pub target: String,
+    pub detail: String,
+}
+
+const USER_COLS: &str = "id,username,password_hash,role,disabled,created,last_login";
+
+fn row_user(r: &rusqlite::Row) -> rusqlite::Result<UserRow> {
+    Ok(UserRow {
+        id: r.get(0)?,
+        username: r.get(1)?,
+        password_hash: r.get(2)?,
+        role: r.get(3)?,
+        disabled: r.get::<_, i64>(4)? != 0,
+        created: r.get(5)?,
+        last_login: r.get(6)?,
+    })
+}
 
 const DEV_COLS: &str = "id,oui,product_class,serial,manufacturer,registered,last_inform,last_boot,last_bootstrap,last_summary,ip,root,tags,provisioned";
 
@@ -577,11 +641,214 @@ impl Db {
         self.conn.lock().execute("DELETE FROM faults WHERE id=?1", [id]).unwrap_or(0) > 0
     }
 
+    pub fn delete_faults_of(&self, device_id: &str, channel: Option<&str>) -> usize {
+        self.conn
+            .lock()
+            .execute("DELETE FROM faults WHERE device_id=?1 AND (?2 IS NULL OR channel=?2)", params![device_id, channel])
+            .unwrap_or(0)
+    }
+
     pub fn count_faults(&self) -> i64 {
         self.conn
             .lock()
             .query_row("SELECT COUNT(*) FROM faults", [], |r| r.get(0))
             .unwrap_or(0)
+    }
+
+    // ---------------- users ----------------
+
+    pub fn count_users(&self) -> i64 {
+        self.conn.lock().query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0)).unwrap_or(0)
+    }
+
+    pub fn count_active_admins(&self) -> i64 {
+        self.conn
+            .lock()
+            .query_row("SELECT COUNT(*) FROM users WHERE role='admin' AND disabled=0", [], |r| r.get(0))
+            .unwrap_or(0)
+    }
+
+    pub fn list_users(&self) -> Vec<UserRow> {
+        let c = self.conn.lock();
+        let mut st = c.prepare(&format!("SELECT {USER_COLS} FROM users ORDER BY username")).unwrap();
+        st.query_map([], row_user).unwrap().filter_map(Result::ok).collect()
+    }
+
+    pub fn get_user(&self, id: i64) -> Option<UserRow> {
+        let c = self.conn.lock();
+        c.query_row(&format!("SELECT {USER_COLS} FROM users WHERE id=?1"), [id], row_user).optional().ok().flatten()
+    }
+
+    pub fn get_user_by_name(&self, name: &str) -> Option<UserRow> {
+        let c = self.conn.lock();
+        c.query_row(&format!("SELECT {USER_COLS} FROM users WHERE username=?1"), [name], row_user)
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn insert_user(&self, username: &str, hash: &str, role: &str) -> anyhow::Result<i64> {
+        let c = self.conn.lock();
+        c.execute(
+            "INSERT INTO users(username,password_hash,role,created) VALUES(?1,?2,?3,?4)",
+            params![username, hash, role, crate::util::now_ms()],
+        )?;
+        Ok(c.last_insert_rowid())
+    }
+
+    pub fn update_user(&self, id: i64, role: Option<&str>, hash: Option<&str>, disabled: Option<bool>) -> bool {
+        let c = self.conn.lock();
+        let mut n = 0;
+        if let Some(r) = role {
+            n += c.execute("UPDATE users SET role=?2 WHERE id=?1", params![id, r]).unwrap_or(0);
+        }
+        if let Some(h) = hash {
+            n += c.execute("UPDATE users SET password_hash=?2 WHERE id=?1", params![id, h]).unwrap_or(0);
+        }
+        if let Some(d) = disabled {
+            n += c.execute("UPDATE users SET disabled=?2 WHERE id=?1", params![id, d as i64]).unwrap_or(0);
+        }
+        n > 0
+    }
+
+    pub fn delete_user(&self, id: i64) -> bool {
+        self.conn.lock().execute("DELETE FROM users WHERE id=?1", [id]).unwrap_or(0) > 0
+    }
+
+    pub fn touch_login(&self, id: i64) {
+        let _ = self.conn.lock().execute(
+            "UPDATE users SET last_login=?2 WHERE id=?1",
+            params![id, crate::util::now_ms()],
+        );
+    }
+
+    // ---------------- settings ----------------
+
+    pub fn get_settings(&self) -> HashMap<String, String> {
+        let c = self.conn.lock();
+        let mut st = c.prepare("SELECT key,value FROM settings").unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().filter_map(Result::ok).collect()
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) {
+        let _ = self.conn.lock().execute(
+            "INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![key, value],
+        );
+    }
+
+    // ---------------- rules (virtual parameters, presets) ----------------
+
+    pub fn list_rules(&self, kind: &str) -> Vec<(String, Value)> {
+        let c = self.conn.lock();
+        let mut st = c.prepare("SELECT name,def FROM rules WHERE kind=?1 ORDER BY name").unwrap();
+        st.query_map([kind], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|(n, d)| (n, serde_json::from_str(&d).unwrap_or(Value::Null)))
+            .collect()
+    }
+
+    pub fn put_rule(&self, kind: &str, name: &str, def: &Value) {
+        let _ = self.conn.lock().execute(
+            "INSERT INTO rules(kind,name,def) VALUES(?1,?2,?3) ON CONFLICT(kind,name) DO UPDATE SET def=excluded.def",
+            params![kind, name, def.to_string()],
+        );
+    }
+
+    pub fn delete_rule(&self, kind: &str, name: &str) -> bool {
+        self.conn.lock().execute("DELETE FROM rules WHERE kind=?1 AND name=?2", params![kind, name]).unwrap_or(0) > 0
+    }
+
+    pub fn count_rules(&self, kind: &str) -> i64 {
+        self.conn.lock().query_row("SELECT COUNT(*) FROM rules WHERE kind=?1", [kind], |r| r.get(0)).unwrap_or(0)
+    }
+
+    /// All (device_id, path, value, type) rows whose path matches any SQL LIKE pattern.
+    pub fn params_like(&self, patterns: &[String], device: Option<&str>) -> Vec<(String, String, Option<String>, String)> {
+        if patterns.is_empty() {
+            return vec![];
+        }
+        let c = self.conn.lock();
+        let like = (0..patterns.len()).map(|i| format!("path LIKE ?{}", i + 2)).collect::<Vec<_>>().join(" OR ");
+        let sql = format!(
+            "SELECT device_id,path,value,type FROM params WHERE object=0 AND (?1 IS NULL OR device_id=?1) AND ({like})"
+        );
+        let mut args: Vec<rusqlite::types::Value> = vec![device.map(|d| d.to_string().into()).unwrap_or(rusqlite::types::Value::Null)];
+        args.extend(patterns.iter().map(|p| rusqlite::types::Value::from(p.clone())));
+        let mut st = c.prepare(&sql).unwrap();
+        st.query_map(params_from_iter(args), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect()
+    }
+
+    /// Generic (label, count) aggregation for dashboard charts.
+    pub fn count_by(&self, sql: &str, since: i64) -> Vec<(String, i64)> {
+        let c = self.conn.lock();
+        let Ok(mut st) = c.prepare(sql) else { return vec![] };
+        st.query_map([since], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            .map(|it| it.filter_map(Result::ok).collect())
+            .unwrap_or_default()
+    }
+
+    // ---------------- files ----------------
+
+    pub fn upsert_file(&self, name: &str, length: i64, file_type: &str, oui: &str, product_class: &str, version: &str) {
+        let _ = self.conn.lock().execute(
+            "INSERT INTO files(name,length,file_type,oui,product_class,version,uploaded) VALUES(?1,?2,?3,?4,?5,?6,?7)
+             ON CONFLICT(name) DO UPDATE SET length=excluded.length, file_type=excluded.file_type, oui=excluded.oui,
+               product_class=excluded.product_class, version=excluded.version, uploaded=excluded.uploaded",
+            params![name, length, file_type, oui, product_class, version, crate::util::now_ms()],
+        );
+    }
+
+    /// (name, length, file_type, oui, product_class, version, uploaded)
+    #[allow(clippy::type_complexity)]
+    pub fn list_files(&self) -> Vec<(String, i64, String, String, String, String, i64)> {
+        let c = self.conn.lock();
+        let mut st = c
+            .prepare("SELECT name,length,file_type,oui,product_class,version,uploaded FROM files ORDER BY uploaded DESC")
+            .unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect()
+    }
+
+    pub fn delete_file_meta(&self, name: &str) {
+        let _ = self.conn.lock().execute("DELETE FROM files WHERE name=?1", [name]);
+    }
+
+    // ---------------- audit ----------------
+
+    pub fn audit(&self, username: &str, action: &str, target: &str, detail: &str) {
+        let _ = self.conn.lock().execute(
+            "INSERT INTO audit(ts,username,action,target,detail) VALUES(?1,?2,?3,?4,?5)",
+            params![crate::util::now_ms(), username, action, target, detail],
+        );
+    }
+
+    pub fn list_audit(&self, limit: i64) -> Vec<AuditRow> {
+        let c = self.conn.lock();
+        let mut st = c
+            .prepare("SELECT id,ts,username,action,target,detail FROM audit ORDER BY id DESC LIMIT ?1")
+            .unwrap();
+        st.query_map([limit], |r| {
+            Ok(AuditRow { id: r.get(0)?, ts: r.get(1)?, username: r.get(2)?, action: r.get(3)?, target: r.get(4)?, detail: r.get(5)? })
+        })
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect()
+    }
+
+    /// Distinct device tags with counts.
+    pub fn tag_counts(&self) -> Vec<(String, i64)> {
+        let c = self.conn.lock();
+        let mut st = c
+            .prepare("SELECT j.value, COUNT(*) FROM devices, json_each(devices.tags) j GROUP BY j.value ORDER BY 2 DESC, 1")
+            .unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().filter_map(Result::ok).collect()
     }
 
     // ---------------- housekeeping ----------------
@@ -595,5 +862,6 @@ impl Db {
         );
         let cutoff = crate::util::now_ms() - fault_keep_days * 86_400_000;
         let _ = c.execute("DELETE FROM faults WHERE ts < ?1", [cutoff]);
+        let _ = c.execute("DELETE FROM audit WHERE ts < ?1", [crate::util::now_ms() - 180 * 86_400_000]);
     }
 }

@@ -261,3 +261,214 @@ async fn nbi_basic_auth_and_many_devices() {
     assert_eq!(ids.len(), 10);
     assert_eq!(ids[0], "FC2F6B-F663NV3a-SIM000019");
 }
+
+async fn login(client: &reqwest::Client, ui: &str, user: &str, pass: &str) -> String {
+    let r = client
+        .post(format!("{ui}/api/login"))
+        .body(json!({"username": user, "password": pass}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "login {user}");
+    r.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn users_settings_virtual_params_presets() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = start(cfg(&dir)).await.unwrap();
+    let cpe = spawn_cpe(&s, 0).await;
+    let id = "00259E-EG8145V5-SIM000000";
+    let nbi = format!("http://{}", s.nbi);
+    let ui = format!("http://{}", s.ui);
+    let client = reqwest::Client::new();
+    wait_for("discovery", 10, || async { s.app.db.get_params(id).len() > 20 }).await;
+
+    // --- virtual parameters (BillingHub names) via NBI query + projection
+    let q = enc(&json!({"VirtualParameters.pppoeUsername": "pel0000@isp"}));
+    let v = nbi_get(&s, &format!("/devices/?query={q}&projection=_id,VirtualParameters")).await;
+    assert_eq!(v.as_array().unwrap().len(), 1, "query by virtual parameter");
+    assert_eq!(v[0]["VirtualParameters"]["pppoeUsername"]["_value"], json!("pel0000@isp"));
+    assert_eq!(v[0]["VirtualParameters"]["getSSID"]["_value"], json!("WIFI-SIM000000-2.4G"));
+    let vps = nbi_get(&s, "/virtual_parameters").await;
+    assert!(vps.as_array().unwrap().iter().any(|x| x["_id"] == "WlanPassword"));
+
+    // set through a virtual parameter -> concrete WANPPPConnection username
+    let r = client
+        .post(format!("{nbi}/devices/{id}/tasks?connection_request&timeout=5000"))
+        .body(json!({"name": "setParameterValues", "parameterValues": [["VirtualParameters.pppoeUsername", "baru@isp"]]}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        cpe.lock().await.value("InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANPPPConnection.1.Username").unwrap(),
+        "baru@isp"
+    );
+    // add a complete new WAN in one task: WANConnectionDevice -> WANPPPConnection -> values
+    let r = client
+        .post(format!("{nbi}/devices/{id}/tasks?connection_request&timeout=5000"))
+        .body(
+            json!({"name": "addObject", "objectName": "InternetGatewayDevice.WANDevice.1.WANConnectionDevice",
+                "then": {"objectName": "WANPPPConnection", "parameterValues": [
+                    ["Enable", true], ["Username", "wan3@isp"], ["Password", "rahasia"], ["X_HW_VLAN", 300, "xsd:unsignedInt"],
+                    ["ConnectionType", "IP_Routed"], ["NATEnabled", true]]}})
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "{:?}", r.text().await);
+    let wan3 = "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.3.WANPPPConnection.1.";
+    {
+        let c = cpe.lock().await;
+        assert_eq!(c.value(&format!("{wan3}Username")).unwrap(), "wan3@isp");
+        assert_eq!(c.value(&format!("{wan3}X_HW_VLAN")).unwrap(), "300");
+    }
+    assert_eq!(s.app.db.get_param(id, &format!("{wan3}Username")).unwrap().value.unwrap(), "wan3@isp", "ACS discovered the new WAN");
+    assert!(s.app.db.get_param(id, &format!("{wan3}ConnectionStatus")).is_some(), "full new subtree discovered");
+    // delete it again
+    let r = client
+        .post(format!("{nbi}/devices/{id}/tasks?connection_request&timeout=5000"))
+        .body(json!({"name": "deleteObject", "objectName": "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.3."}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(s.app.db.get_param(id, &format!("{wan3}Username")).is_none());
+
+    // custom declarative VP
+    let r = client
+        .put(format!("{nbi}/virtual_parameters/uptimeVP"))
+        .body(json!({"read": ["InternetGatewayDevice.DeviceInfo.UpTime"]}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let v = nbi_get(&s, &format!("/devices/?query={}&projection=VirtualParameters.uptimeVP", enc(&json!({"_id": id})))).await;
+    assert!(v[0]["VirtualParameters"]["uptimeVP"]["_value"].is_number());
+
+    // --- GenieACS-format preset: tagged devices get inform interval 600 on connection request
+    let preset = json!({"weight": 0, "precondition": "{\"_tags\":\"preset-uji\"}", "events": {"6 CONNECTION REQUEST": true},
+        "configurations": [{"type": "value", "name": "InternetGatewayDevice.ManagementServer.PeriodicInformInterval", "value": "600"}]});
+    let r = client.put(format!("{nbi}/presets/interval-uji")).body(preset.to_string()).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let r = client.put(format!("{nbi}/presets/salah")).body(r#"{"configurations":[{"type":"provision","name":"x"}]}"#).send().await.unwrap();
+    assert_eq!(r.status(), 400, "JS provisions are rejected clearly");
+    client.post(format!("{nbi}/devices/{id}/tags/preset-uji")).send().await.unwrap();
+
+    // --- users + roles
+    let admin = login(&client, &ui, "admin", "rahasia-uji").await;
+    let mk = |u: &str, role: &str| json!({"username": u, "password": "password-uji-1", "role": role}).to_string();
+    for (u, role) in [("opr1", "operator"), ("lihat1", "viewer")] {
+        let r = client.post(format!("{ui}/api/users")).header("cookie", &admin).body(mk(u, role)).send().await.unwrap();
+        assert_eq!(r.status(), 201, "create {u}");
+    }
+    let r = client.post(format!("{ui}/api/users")).header("cookie", &admin).body(mk("opr1", "viewer")).send().await.unwrap();
+    assert_eq!(r.status(), 409, "duplicate username");
+    let r = client.post(format!("{ui}/api/users")).header("cookie", &admin).body(json!({"username": "x1", "password": "pendek", "role": "viewer"}).to_string()).send().await.unwrap();
+    assert_eq!(r.status(), 400, "short password");
+
+    let viewer = login(&client, &ui, "lihat1", "password-uji-1").await;
+    let opr = login(&client, &ui, "opr1", "password-uji-1").await;
+    let r = client.get(format!("{ui}/api/devices")).header("cookie", &viewer).send().await.unwrap();
+    assert_eq!(r.status(), 200, "viewer can read");
+    let r = client.post(format!("{ui}/api/devices/{id}/summon")).header("cookie", &viewer).send().await.unwrap();
+    assert_eq!(r.status(), 403, "viewer cannot summon");
+    let r = client.get(format!("{ui}/api/users")).header("cookie", &opr).send().await.unwrap();
+    assert_eq!(r.status(), 403, "operator cannot manage users");
+    let r = client.post(format!("{ui}/api/devices/{id}/tasks")).header("cookie", &opr).body(r#"{"name":"factoryReset"}"#).send().await.unwrap();
+    assert_eq!(r.status(), 403, "factory reset is admin-only");
+
+    // operator summons -> "6 CONNECTION REQUEST" session -> preset applied
+    let r: Value = client.post(format!("{ui}/api/devices/{id}/summon")).header("cookie", &opr).send().await.unwrap().json().await.unwrap();
+    assert_eq!(r["ok"], json!(true));
+    wait_for("preset applied", 10, || async {
+        cpe.lock().await.value("InternetGatewayDevice.ManagementServer.PeriodicInformInterval").as_deref() == Some("600")
+    })
+    .await;
+
+    // bulk tag + refresh
+    let r: Value = client
+        .post(format!("{ui}/api/bulk"))
+        .header("cookie", &opr)
+        .body(json!({"ids": [id, "nope"], "action": "tag", "tag": "massal"}).to_string())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r["ok"], json!(1));
+    assert_eq!(r["failed"].as_array().unwrap().len(), 1);
+    let r: Value = client
+        .post(format!("{ui}/api/bulk"))
+        .header("cookie", &opr)
+        .body(json!({"ids": [id], "action": "refresh"}).to_string())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r["ok"], json!(1), "bulk refresh: {r}");
+    let tags: Value = client.get(format!("{ui}/api/tags")).header("cookie", &opr).send().await.unwrap().json().await.unwrap();
+    assert!(tags.as_array().unwrap().iter().any(|t| t["tag"] == "massal" && t["count"] == 1));
+
+    // last admin protection
+    let users: Value = client.get(format!("{ui}/api/users")).header("cookie", &admin).send().await.unwrap().json().await.unwrap();
+    let admin_id = users.as_array().unwrap().iter().find(|u| u["username"] == "admin").unwrap()["id"].as_i64().unwrap();
+    let opr_id = users.as_array().unwrap().iter().find(|u| u["username"] == "opr1").unwrap()["id"].as_i64().unwrap();
+    let r = client.patch(format!("{ui}/api/users/{admin_id}")).header("cookie", &admin).body(r#"{"role":"viewer"}"#).send().await.unwrap();
+    assert_eq!(r.status(), 400, "cannot demote last admin");
+    // disabling a user ends their session
+    let r = client.patch(format!("{ui}/api/users/{opr_id}")).header("cookie", &admin).body(r#"{"disabled":true}"#).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let r = client.get(format!("{ui}/api/devices")).header("cookie", &opr).send().await.unwrap();
+    assert_eq!(r.status(), 401, "disabled user logged out");
+    let r = client.post(format!("{ui}/api/login")).body(r#"{"username":"opr1","password":"password-uji-1"}"#).send().await.unwrap();
+    assert_eq!(r.status(), 401, "disabled user cannot log in");
+
+    // --- settings: live change of NBI auth + option 43
+    let r = client
+        .put(format!("{ui}/api/settings"))
+        .header("cookie", &admin)
+        .body(json!({"acsUrl": "http://acs.contoh.id:7547", "nbiUsername": "billing", "nbiPassword": "nbi-pass-1"}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let st: Value = r.json().await.unwrap();
+    assert!(st["option43"].as_str().unwrap().starts_with("0x01"));
+    assert_eq!(reqwest::get(format!("{nbi}/devices")).await.unwrap().status(), 401, "NBI auth applied live");
+    let r = client.get(format!("{nbi}/devices")).basic_auth("billing", Some("nbi-pass-1")).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let r = client.put(format!("{ui}/api/settings")).header("cookie", &viewer).body("{}").send().await.unwrap();
+    assert_eq!(r.status(), 403);
+
+    // --- files with metadata
+    let r = client
+        .put(format!("{nbi}/files/fw-uji.bin"))
+        .basic_auth("billing", Some("nbi-pass-1"))
+        .header("fileType", "1 Firmware Upgrade Image")
+        .header("oui", "00259E")
+        .header("version", "V5R021")
+        .body(vec![7u8; 4096])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let files: Value = client.get(format!("{nbi}/files")).basic_auth("billing", Some("nbi-pass-1")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(files[0]["_id"], json!("fw-uji.bin"));
+    assert_eq!(files[0]["length"], json!(4096));
+    assert_eq!(files[0]["metadata"]["version"], json!("V5R021"));
+
+    // --- audit trail recorded the actions
+    let audit: Value = client.get(format!("{ui}/api/audit")).header("cookie", &admin).send().await.unwrap().json().await.unwrap();
+    let acts: Vec<&str> = audit.as_array().unwrap().iter().filter_map(|a| a["action"].as_str()).collect();
+    for want in ["user.tambah", "summon", "massal.tag", "pengaturan.ubah", "user.ubah", "login.gagal"] {
+        assert!(acts.contains(&want), "audit has {want}: {acts:?}");
+    }
+    let ss: Value = client.get(format!("{ui}/api/settings")).header("cookie", &admin).send().await.unwrap().json().await.unwrap();
+    assert_eq!(ss["acsUrl"], json!("http://acs.contoh.id:7547"));
+}

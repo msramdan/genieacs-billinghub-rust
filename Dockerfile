@@ -8,10 +8,10 @@ COPY . .
 RUN cargo build --release --bin billinghub-acs --bin cpe-sim
 
 FROM alpine:3.20
-RUN adduser -D -h /data bhacs && mkdir -p /data/files && chown -R bhacs /data
+RUN apk add --no-cache iputils tzdata && adduser -D -h /data bhacs && mkdir -p /data/files && chown -R bhacs /data
 COPY --from=build /src/target/release/billinghub-acs /src/target/release/cpe-sim /usr/local/bin/
 USER bhacs
-ENV BH_DB_PATH=/data/acs.db BH_FILES_DIR=/data/files
+ENV BH_DB_PATH=/data/acs.db BH_FILES_DIR=/data/files TZ=Asia/Jakarta
 EXPOSE 7547 7557 3000 7567
 VOLUME /data
 ENTRYPOINT ["billinghub-acs"]

@@ -29,12 +29,19 @@ sudah memakai GenieACS bisa langsung diarahkan ke sini.
   - `GET/PUT/DELETE /files`
   - Query ala Mongo: `$eq $ne $gt $gte $lt $lte $in $nin $regex $options $exists $not $and $or $nor`,
     berlaku untuk parameter, `_tags`, `_lastInform`, `_deviceId.*`.
-- **Dashboard**:
-  - Statistik online, sebaran "terakhir terlihat" 24 jam untuk mendeteksi gangguan massal, dan daftar model.
-  - Pencarian serial, PPPoE, SSID, atau IP.
-  - Kolom redaman RX.
-  - Panel perangkat untuk ganti WiFi dan PPPoE, edit parameter langsung, reboot, factory reset, tag, serta riwayat task/fault.
+- **Virtual parameter & preset** (deklaratif, tanpa JavaScript): nama VP sama dengan GenieACS BillingHub
+  (`pppoeUsername`, `pppoePassword`, `getSSID`, `WlanPassword`, `activedevices`, `IPTR069`, `RXPower`, `superAdmin`, …),
+  bisa dipakai di query/projection/setParameterValues NBI. Preset format GenieACS (`value`) bisa di-PUT langsung.
+- **Tambah WAN satu task**: `addObject` + `then` (WANConnectionDevice → WANPPPConnection/WANIPConnection → nilai).
+- **Multi-pengguna**: peran admin / operator / viewer, password argon2, log aktivitas (audit), pengaturan koneksi bisa diubah dari UI tanpa restart.
+- **Dashboard** (desktop & mobile, mode terang/gelap):
+  - Ringkasan: status jaringan, "terakhir terlihat" 24 jam, sebaran redaman optik per 1 dB + daftar ONT kritis, model, versi firmware, perangkat baru, task 24 jam, fault terbanyak.
+  - Perangkat: cari (serial/PPPoE/SSID/IP/tag), filter status & tag, aksi massal (summon, sinkron, reboot, tag, hapus).
+  - Detail ONT: summon, WiFi, PPPoE, kelola WAN (tambah/ubah/hapus), host LAN, pohon parameter (refresh/tambah/hapus instance), kirim firmware, riwayat.
+  - Koneksi CWMP & NBI: ACS URL siap salin, DHCP option 43, contoh NBI, pengaturan auth.
 - **Simulator ONT** (`cpe-sim`) untuk load test, dan test end-to-end lewat HTTP sungguhan.
+
+**Panduan instalasi lengkap (Linux langsung, Docker, STB Armbian): [docs/INSTALL.md](docs/INSTALL.md).**
 
 ## Build
 
@@ -44,13 +51,13 @@ cargo test                            # unit + end-to-end (ACS + ONT simulasi)
 docker build -t billinghub-acs .      # binary statis musl, jalan di Ubuntu 18.04+
 ```
 
-## Install (Ubuntu/Debian, systemd)
+## Install singkat
 
 ```bash
-# ambil binary statis dari image docker
-docker create --name bh billinghub-acs && docker cp bh:/usr/local/bin/billinghub-acs . && docker rm bh
-sudo ./deploy/install.sh ./billinghub-acs
-cat /root/billinghub-acs-admin.txt     # password admin UI (acak)
+./deploy/build-release.sh              # dist/billinghub-acs-<ver>-{x86_64,aarch64,armv7}.tar.gz
+# di server/STB:
+tar xzf billinghub-acs-*-x86_64.tar.gz && cd billinghub-acs-*-x86_64 && sudo ./install.sh
+cat /root/billinghub-acs-admin.txt     # akun admin awal (acak)
 ```
 
 Config ada di `/etc/billinghub-acs/config.toml` (lihat `config.example.toml`); setiap kunci juga bisa

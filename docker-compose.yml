@@ -1,0 +1,23 @@
+# docker compose up -d   (lihat docs/INSTALL.md bagian Docker)
+services:
+  acs:
+    image: billinghub-acs:latest
+    build: .
+    container_name: billinghub-acs
+    restart: unless-stopped
+    ports:
+      - "7547:7547"   # CWMP  (ACS URL di ONT)
+      - "7557:7557"   # NBI   (billing)
+      - "3000:3000"   # UI admin
+      - "7567:7567"   # file server (firmware)
+    volumes:
+      - bhacs-data:/data
+    environment:
+      TZ: Asia/Jakarta
+      RUST_LOG: info
+      BH_ADMIN_PASSWORD: ${BH_ADMIN_PASSWORD:?isi BH_ADMIN_PASSWORD di file .env}
+      BH_CR_USERNAME: bhacs
+      BH_CR_PASSWORD: ${BH_CR_PASSWORD:?isi BH_CR_PASSWORD di file .env}
+      BH_FS_URL: ${BH_FS_URL:-}
+volumes:
+  bhacs-data:

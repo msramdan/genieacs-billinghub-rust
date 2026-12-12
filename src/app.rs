@@ -1,7 +1,9 @@
 use crate::config::Config;
 use crate::cwmp::Session;
 use crate::db::Db;
-use parking_lot::Mutex;
+use crate::auth::UiSession;
+use crate::settings::Settings;
+use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -18,8 +20,10 @@ pub struct App {
     pub conn_index: Mutex<HashMap<String, String>>,
     /// Woken whenever a task finishes, so NBI callers waiting on it return quickly.
     pub task_notify: Notify,
-    /// UI login tokens -> expiry (ms).
-    pub ui_tokens: Mutex<HashMap<String, i64>>,
+    /// UI login token -> session.
+    pub ui_tokens: Mutex<HashMap<String, UiSession>>,
+    /// Runtime-editable settings (config defaults + values saved from the UI).
+    pub settings: RwLock<Settings>,
     pub http: reqwest::Client,
     pub started: Instant,
 }
@@ -30,16 +34,36 @@ impl App {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_millis(cfg.cr_timeout_ms))
             .build()?;
-        Ok(Arc::new(Self {
+        let mut settings = Settings::from_config(&cfg);
+        settings.apply(&db.get_settings());
+        if db.count_users() == 0 {
+            let hash = crate::auth::hash_password(&cfg.admin_password);
+            db.insert_user(&cfg.admin_username, &hash, "admin")?;
+            tracing::info!(user = %cfg.admin_username, "created initial admin account from config");
+        }
+        let app = Arc::new(Self {
             cfg,
             db,
             sessions: Mutex::new(HashMap::new()),
             conn_index: Mutex::new(HashMap::new()),
             task_notify: Notify::new(),
             ui_tokens: Mutex::new(HashMap::new()),
+            settings: RwLock::new(settings),
             http,
             started: Instant::now(),
-        }))
+        });
+        crate::rules::seed_defaults(&app);
+        Ok(app)
+    }
+
+    /// Snapshot of the current settings.
+    pub fn settings(&self) -> Settings {
+        self.settings.read().clone()
+    }
+
+    /// Drop every login session of a user (after disable / delete / role or password change).
+    pub fn logout_user(&self, user_id: i64) {
+        self.ui_tokens.lock().retain(|_, s| s.user_id != user_id);
     }
 }
 
@@ -88,7 +112,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Servers> {
             if n % 120 == 0 {
                 hk.db.prune(hk.cfg.task_history_keep, hk.cfg.fault_keep_days);
                 let now = crate::util::now_ms();
-                hk.ui_tokens.lock().retain(|_, exp| *exp > now);
+                hk.ui_tokens.lock().retain(|_, s| s.exp > now);
             }
         }
     });
