@@ -4,6 +4,21 @@ TR-069 / CWMP Auto Configuration Server untuk ISP: satu binary Rust dengan datab
 Tidak butuh MongoDB atau Node.js. NBI-nya kompatibel dengan GenieACS, jadi aplikasi billing yang
 sudah memakai GenieACS bisa langsung diarahkan ke sini.
 
+## 🚀 Pasang dalam 1 perintah
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/msramdan/genieacs-billinghub-rust/main/deploy/get.sh | sudo sh
+```
+
+Panduan langkah demi langkah, ramah pemula:
+
+| Tempat pasang | Panduan |
+|---|---|
+| 🐧 VPS / server **Ubuntu / Debian** | [docs/install-ubuntu.md](docs/install-ubuntu.md) |
+| 🐳 **Docker** | [docs/install-docker.md](docs/install-docker.md) |
+| 📦 **STB Armbian** (HG680P, B860H, dll.) | [docs/install-stb.md](docs/install-stb.md) |
+| ✅ Setelah instalasi (ONT, billing, MikroTik, troubleshooting) | [docs/setelah-install.md](docs/setelah-install.md) |
+
 | Listener | Port default | Fungsi |
 |---|---|---|
 | CWMP | 7547 | Sesi ONT/CPE (Inform, RPC) — isi ACS URL di ONT: `http://<domain>:7547` |
@@ -41,8 +56,6 @@ sudah memakai GenieACS bisa langsung diarahkan ke sini.
   - Koneksi CWMP & NBI: ACS URL siap salin, DHCP option 43, contoh NBI, pengaturan auth.
 - **Simulator ONT** (`cpe-sim`) untuk load test, dan test end-to-end lewat HTTP sungguhan.
 
-**Panduan instalasi lengkap (Linux langsung, Docker, STB Armbian): [docs/INSTALL.md](docs/INSTALL.md).**
-
 ## Build
 
 ```bash
@@ -51,13 +64,11 @@ cargo test                            # unit + end-to-end (ACS + ONT simulasi)
 docker build -t billinghub-acs .      # binary statis musl, jalan di Ubuntu 18.04+
 ```
 
-## Install singkat
+## Paket rilis
 
 ```bash
-./deploy/build-release.sh              # dist/billinghub-acs-<ver>-{x86_64,aarch64,armv7}.tar.gz
-# di server/STB:
-tar xzf billinghub-acs-*-x86_64.tar.gz && cd billinghub-acs-*-x86_64 && sudo ./install.sh
-cat /root/billinghub-acs-admin.txt     # akun admin awal (acak)
+./deploy/build-release.sh              # dist/billinghub-acs-{x86_64,aarch64,armv7}.tar.gz + SHA256SUMS
+git tag v0.1.0 && git push origin v0.1.0   # GitHub Actions: test, rilis paket, image ghcr.io (amd64/arm64/armv7)
 ```
 
 Config ada di `/etc/billinghub-acs/config.toml` (lihat `config.example.toml`); setiap kunci juga bisa
@@ -93,5 +104,19 @@ ONT ──CWMP/HTTP──► cwmp.rs (sesi, antrian RPC) ──► db.rs (SQLite
 billing ──NBI──► nbi.rs / tasks.rs ──summon──► cr.rs (Digest)
 admin  ──UI───► ui.rs + web/index.html
 ```
+
+## ☕ Traktir kopi
+
+Repo ini gratis dan open source. Kalau ACS ini bikin kerjaan NOC kamu lebih santai,
+ONT nggak perlu didatengin satu-satu, atau server jadi lebih adem, boleh banget traktir kopi biar kami makin
+semangat ngoprek fitur baru. Seikhlasnya aja, nggak traktir juga tetap boleh pakai sepuasnya 😄
+
+<p align="center">
+  <img src="docs/assets/qris-billinghub.webp" alt="QRIS BillingHub.id" width="300">
+</p>
+
+<p align="center"><sub>QRIS a.n. <b>BILLINGHUB.ID, DIGITAL &amp; KREATIF</b> · bisa scan dari GoPay, m-banking, atau e-wallet apa aja yang support QRIS</sub></p>
+
+Nemu bug atau punya ide fitur? Langsung buka [issue](https://github.com/msramdan/genieacs-billinghub-rust/issues) aja, santai.
 
 Lisensi: MIT.

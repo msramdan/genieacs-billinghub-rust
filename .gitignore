@@ -6,3 +6,4 @@ config.toml
 /files
 /dist
 .env
+*.stackdump

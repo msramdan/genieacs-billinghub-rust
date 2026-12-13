@@ -1,0 +1,14 @@
+# BillingHub ACS settings for bench/run.sh: same work as a GenieACS install without provisions
+# (no automatic discovery / summary refresh; discovery is driven by the NBI refreshObject task in the test).
+db_path    = "/data/acs.db"
+files_dir  = "/data/files"
+cwmp_listen = "0.0.0.0:7547"
+nbi_listen  = "0.0.0.0:7557"
+ui_listen   = "0.0.0.0:3000"
+fs_listen   = "0.0.0.0:7567"
+admin_username = "admin"
+admin_password = "bench-only-password"
+refresh_on_bootstrap = false
+summary_refresh_secs = 0
+cr_username = "bhacs"
+cr_password = "bench-cr-pass"

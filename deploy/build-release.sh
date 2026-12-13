@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Build static (musl) release binaries for servers and STBs, from any machine with Docker.
-#   ./deploy/build-release.sh            -> dist/billinghub-acs-<ver>-<arch>.tar.gz
+# Build static (musl) release packages for servers and STBs, from any machine with Docker.
+#   ./deploy/build-release.sh            -> dist/billinghub-acs-{x86_64,aarch64,armv7}.tar.gz + SHA256SUMS
 #   ARCHS="aarch64" ./deploy/build-release.sh
 # Uses cargo-zigbuild (zig as cross C compiler for the bundled SQLite), no QEMU needed.
+# Package names carry no version so ".../releases/latest/download/<name>" links stay stable;
+# the version is in the VERSION file inside each package.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ARCHS="${ARCHS:-x86_64 aarch64 armv7}"
@@ -20,12 +22,14 @@ docker run --rm -v "$SRC:/io" -v bhacs-zig-cargo:/usr/local/cargo/registry -v bh
     mkdir -p /io/dist
     for t in $targets; do
       case \$t in x86_64*) a=x86_64;; aarch64*) a=aarch64;; armv7*) a=armv7;; esac
-      d=/tmp/billinghub-acs-$VER-\$a; rm -rf \$d; mkdir -p \$d
+      d=/tmp/billinghub-acs-\$a; rm -rf \$d; mkdir -p \$d
       cp /target/\$t/release/billinghub-acs /target/\$t/release/cpe-sim \$d/
-      cp deploy/install.sh deploy/billinghub-acs.service config.example.toml docs/INSTALL.md \$d/
+      cp deploy/install.sh deploy/billinghub-acs.service config.example.toml \$d/
+      cp -r docs \$d/docs
+      echo $VER > \$d/VERSION
       chmod 755 \$d/billinghub-acs \$d/cpe-sim \$d/install.sh
-      tar -C /tmp -czf /io/dist/billinghub-acs-$VER-\$a.tar.gz billinghub-acs-$VER-\$a
+      tar -C /tmp -czf /io/dist/billinghub-acs-\$a.tar.gz billinghub-acs-\$a
     done
-    cd /io/dist && sha256sum billinghub-acs-$VER-*.tar.gz > SHA256SUMS
+    cd /io/dist && sha256sum billinghub-acs-*.tar.gz > SHA256SUMS
   "
 ls -l dist/
