@@ -4,20 +4,25 @@ TR-069 / CWMP Auto Configuration Server untuk ISP: satu binary Rust dengan datab
 Tidak butuh MongoDB atau Node.js. NBI-nya kompatibel dengan GenieACS, jadi aplikasi billing yang
 sudah memakai GenieACS bisa langsung diarahkan ke sini.
 
-## 🚀 Pasang dalam 1 perintah
+## 🚀 Instalasi
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/msramdan/genieacs-billinghub-rust/main/deploy/get.sh | sudo sh
-```
-
-Panduan langkah demi langkah, ramah pemula:
+**1. Pilih panduan sesuai tempat pasang.** Setiap panduan berisi langkah demi langkah dan ramah pemula:
 
 | Tempat pasang | Panduan |
 |---|---|
 | 🐧 VPS / server **Ubuntu / Debian** | [docs/install-ubuntu.md](docs/install-ubuntu.md) |
-| 🐳 **Docker** | [docs/install-docker.md](docs/install-docker.md) |
 | 📦 **STB Armbian** (HG680P, B860H, dll.) | [docs/install-stb.md](docs/install-stb.md) |
-| ✅ Setelah instalasi (ONT, billing, MikroTik, troubleshooting) | [docs/setelah-install.md](docs/setelah-install.md) |
+| 🐳 **Docker** | [docs/install-docker.md](docs/install-docker.md) |
+
+**2. Setelah terpasang**, ikuti [docs/setelah-install.md](docs/setelah-install.md): login, menyambungkan ONT dan billing, MikroTik, dan troubleshooting.
+
+> 💡 **Sudah biasa pakai Linux?** Untuk Ubuntu/Debian/Armbian, intinya cuma satu perintah ini
+> (sama dengan langkah 3 di panduan Ubuntu & STB):
+> ```bash
+> curl -fsSL https://raw.githubusercontent.com/msramdan/genieacs-billinghub-rust/main/deploy/get.sh | sudo sh
+> ```
+
+### Port yang dipakai
 
 | Listener | Port default | Fungsi |
 |---|---|---|
