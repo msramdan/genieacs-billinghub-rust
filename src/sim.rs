@@ -383,7 +383,18 @@ pub struct SimStats {
     pub crs: AtomicU64,
 }
 
+/// HTTP client for one simulated device: a single pooled connection, closed shortly after the session ends.
+pub fn device_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .pool_max_idle_per_host(1)
+        .pool_idle_timeout(Duration::from_millis(1500))
+        .build()
+        .expect("http client")
+}
+
 /// One full CWMP session (Inform .. 204). Returns the number of RPCs handled.
+/// `client` should be the device's own client (see `device_client`): like a real CPE the whole session then runs
+/// over one keep-alive TCP connection, which ACSs that bind a session to the socket (GenieACS) rely on.
 pub async fn run_session(cpe: &Arc<Mutex<SimCpe>>, client: &reqwest::Client, acs: &str, events: &[String]) -> anyhow::Result<u32> {
     let inform = cpe.lock().await.inform_xml(events);
     let r = client.post(acs).header(header::CONTENT_TYPE, "text/xml").body(inform).send().await?;
@@ -407,6 +418,9 @@ pub async fn run_session(cpe: &Arc<Mutex<SimCpe>>, client: &reqwest::Client, acs
         let r = req.send().await?;
         if r.status() == StatusCode::NO_CONTENT {
             break;
+        }
+        if !r.status().is_success() {
+            anyhow::bail!("ACS answered HTTP {}", r.status());
         }
         let txt = r.text().await?;
         if txt.trim().is_empty() {

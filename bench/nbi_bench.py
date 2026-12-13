@@ -42,6 +42,8 @@ def total(base, path, query=None):
     if query:
         params["query"] = query
     st, _, h, body = req(q(base, path, **params))
+    if st == 404 and path.endswith("/"):          # some NBIs only route the collection without a trailing slash
+        st, _, h, body = req(q(base, path.rstrip("/"), **params))
     if st != 200:
         return -1
     t = h.get("total") if h else None

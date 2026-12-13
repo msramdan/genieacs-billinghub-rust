@@ -33,7 +33,6 @@ async fn main() -> anyhow::Result<()> {
             _ => anyhow::bail!("unknown argument {a}"),
         }
     }
-    let client = reqwest::Client::builder().pool_max_idle_per_host(0).build()?;
     let stats = Arc::new(SimStats::default());
     let t0 = Instant::now();
     for i in 0..count {
@@ -45,7 +44,8 @@ async fn main() -> anyhow::Result<()> {
         let port = listener.local_addr()?.port();
         let cr_url = format!("http://{cr_host}:{port}/cr");
         let cpe = Arc::new(Mutex::new(SimCpe::new(i, &prefix, &cr_url, &acs)));
-        tokio::spawn(run_device(cpe, listener, client.clone(), acs.clone(), Duration::from_secs(interval), stats.clone()));
+        // one client (= one keep-alive connection) per device, like real CPEs
+        tokio::spawn(run_device(cpe, listener, billinghub_acs::sim::device_client(), acs.clone(), Duration::from_secs(interval), stats.clone()));
         // stagger like a real network coming back after an outage
         if i % 50 == 49 {
             tokio::time::sleep(Duration::from_millis(50)).await;
