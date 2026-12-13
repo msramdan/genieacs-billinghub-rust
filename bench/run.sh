@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Head-to-head benchmark: BillingHub ACS (Rust) vs GenieACS 1.2.x, on the same machine, same CPU budget.
-#   ./bench/run.sh rust       -> bench/results/rust/
-#   ./bench/run.sh genieacs   -> bench/results/genieacs/
-# The ACS under test (incl. MongoDB for GenieACS) is pinned to CPUs $ACS_CPUS; simulator + NBI client to $SIM_CPUS.
-# Requires: docker, images bhacs:bench (Dockerfile.dist), bench-genieacs:1.2.16 (bench/genieacs.Dockerfile), mongo:7.
+#   ./bench/run-in-docker.sh rust       -> bench/results/rust/summary.jsonl
+#   ./bench/run-in-docker.sh genieacs   -> bench/results/genieacs/summary.jsonl
+# The ACS under test (incl. MongoDB for GenieACS) is pinned to CPUs $ACS_CPUS; simulator + this runner to $SIM_CPUS.
+# CPU is measured from the containers' cgroup counters (cpuacct.usage) per phase, memory as the summed VmRSS of
+# every process in the containers - no polling sampler, so measuring does not steal CPU from the ACS.
+# Requires images: bhacs:bench (Dockerfile.dist), bench-genieacs:1.2.16 (bench/genieacs.Dockerfile), mongo:7.
 set -uo pipefail
 STACK="${1:?rust|genieacs}"
 ACS_CPUS="${ACS_CPUS:-0,1}"
@@ -13,31 +15,49 @@ RUST_IMG="${RUST_IMG:-bhacs:bench}"
 GENIE_IMG="${GENIE_IMG:-bench-genieacs:1.2.16}"
 export MSYS_NO_PATHCONV=1
 cd "$(dirname "$0")"
-HERE="$(pwd -W 2>/dev/null || pwd)"
+HERE="${HOST_BENCH_DIR:-$(pwd -W 2>/dev/null || pwd)}"   # bench dir as the Docker host sees it (bind mounts)
 OUT="results/$STACK"; mkdir -p "$OUT"; : > "$OUT/summary.jsonl"
 NET=bench
 NBI=http://acs:7557
 log() { printf '\n== %s  %s\n' "$(date +%T)" "$*"; }
 rec() { echo "$1" | tee -a "$OUT/summary.jsonl"; }
-py() { docker run --rm --network $NET --cpuset-cpus "$SIM_CPUS" -v "$HERE:/b:ro" python:3.12-slim python /b/nbi_bench.py "$@"; }
 now_ms() { date +%s%3N; }
+num() { sed 's/[^0-9-]//g'; }
 
-cleanup() { docker rm -f acs mongo sim statsd >/dev/null 2>&1; }
+# inside run-in-docker.sh the runner sits on the bench network with python3: no container per call
+if [ -n "${IN_BENCH:-}" ]; then
+  py() { python3 "$PWD/nbi_bench.py" "$@"; }
+  PUT_DIR="$PWD"
+else
+  py() { docker run --rm --network $NET --cpuset-cpus "$SIM_CPUS" -v "$HERE:/b:ro" python:3.12-slim python /b/nbi_bench.py "$@"; }
+  PUT_DIR=/b
+fi
+
+CONTAINERS="acs"; [ "$STACK" = genieacs ] && CONTAINERS="acs mongo"
+# CPU nanoseconds used so far by the whole stack (cgroup v1 cpuacct, falls back to v2 cpu.stat)
+cpu_ns() {
+  local t=0 c v
+  for c in $CONTAINERS; do
+    v=$(docker exec "$c" sh -c 'cat /sys/fs/cgroup/cpuacct/cpuacct.usage 2>/dev/null || awk "/usage_usec/{print \$2*1000}" /sys/fs/cgroup/cpu.stat')
+    t=$(( t + ${v%.*} ))
+  done
+  echo $t
+}
+# resident memory of every process in a container (MiB) - docker stats under-reports on WSL2
+rss() { docker exec "$1" sh -c 'cat /proc/[0-9]*/status 2>/dev/null' | awk '/^VmRSS/{s+=$2} END{printf "%.1f", s/1024}'; }
+mem_json() { local j="\"acs_rss_mib\":$(rss acs)"; [ "$STACK" = genieacs ] && j="$j,\"mongo_rss_mib\":$(rss mongo)"; echo "$j"; }
+# phase accounting: begin; ... ; usage -> "wall_ms","cpu_s","cpu_pct" (100% = all ACS cores busy)
+begin() { P_T0=$(now_ms); P_C0=$(cpu_ns); }
+usage() {
+  local t1 c1; t1=$(now_ms); c1=$(cpu_ns)
+  awk -v w=$(( t1 - P_T0 )) -v c=$(( c1 - P_C0 )) -v n="$(echo "$ACS_CPUS" | tr ',' '\n' | wc -l)" \
+    'BEGIN{printf "\"wall_ms\":%d,\"cpu_s\":%.2f,\"cpu_pct\":%.1f", w, c/1e9, (c/1e9)/(w/1000)/n*100}'
+}
+
+cleanup() { docker rm -f acs mongo sim >/dev/null 2>&1; }
 cleanup
 docker network create $NET >/dev/null 2>&1
-
-# ---- resource sampler: docker stats -> stats.csv (epoch_ms,name,cpu%,mem); docker stats fails if any
-# named container is missing, so only ask for the ones that exist right now
-running() { docker ps --format '{{.Names}}' | grep -xE "${1:-acs|mongo|sim}"; }
-( while true; do
-    names=$(running)
-    [ -n "$names" ] && docker stats --no-stream --format '{{.Name}},{{.CPUPerc}},{{.MemUsage}}' $names 2>/dev/null | sed "s/^/$(date +%s%3N),/"
-    sleep 1
-  done ) > "$OUT/stats.csv" &
-SAMPLER=$!
-trap 'kill $SAMPLER 2>/dev/null; cleanup' EXIT INT TERM
-phase() { echo "$(now_ms),$1" >> "$OUT/phases.csv"; }
-: > "$OUT/phases.csv"
+trap cleanup EXIT INT TERM
 
 start_sim() { # count interval prefix
   docker rm -f sim >/dev/null 2>&1
@@ -48,7 +68,6 @@ sim_last() { docker logs sim 2>&1 | grep '^t=' | tail -1; }
 
 # ---- 0. start + idle footprint
 log "start $STACK"
-phase start
 T0=$(now_ms)
 if [ "$STACK" = rust ]; then
   docker run -d --name acs --network $NET --cpuset-cpus "$ACS_CPUS" --ulimit nofile=65536:65536 \
@@ -60,47 +79,46 @@ fi
 py wait $NBI >/dev/null
 READY=$(now_ms)
 if [ "$STACK" = genieacs ]; then   # stock-style inform provision: connection request credentials
-  py put $NBI /provisions/inform /b/genieacs-inform.js >/dev/null
-  py put $NBI /presets/inform /b/genieacs-preset.json >/dev/null
+  py put $NBI /provisions/inform "$PUT_DIR/genieacs-inform.js" >/dev/null
+  py put $NBI /presets/inform "$PUT_DIR/genieacs-preset.json" >/dev/null
 fi
 rec "{\"phase\":\"startup\",\"ready_ms\":$(( READY - T0 ))}"
 sleep 15
-phase idle
-rec "{\"phase\":\"idle_mem\",\"stats\":\"$(docker stats --no-stream --format '{{.Name}}={{.MemUsage}}' $(running 'acs|mongo') 2>/dev/null | tr '\n' ' ')\"}"
+begin; sleep 10
+rec "{\"phase\":\"idle\",$(usage),$(mem_json)}"
 
 # ---- 1. onboarding storm: N new ONTs (BOOTSTRAP) at ~1000/s
 log "onboarding $N ONTs"
-phase onboard
-T0=$(now_ms)
+begin
 start_sim "$N" 60 BENCH
-until [ "$(py count $NBI | sed 's/[^0-9-]//g')" -ge "$N" ] 2>/dev/null; do
-  sleep 0.5
-  [ $(( $(now_ms) - T0 )) -gt 300000 ] && { echo "onboarding timeout"; break; }
+until [ "$(py count $NBI | num)" -ge "$N" ] 2>/dev/null; do
+  sleep 0.2
+  [ $(( $(now_ms) - P_T0 )) -gt 300000 ] && { echo "onboarding timeout"; break; }
 done
-rec "{\"phase\":\"onboard\",\"devices\":$(py count $NBI | sed 's/[^0-9-]//g'),\"all_registered_ms\":$(( $(now_ms) - T0 )),\"sim\":\"$(sim_last)\"}"
+rec "{\"phase\":\"onboard\",\"devices\":$(py count $NBI | num),$(usage),$(mem_json),\"sim\":\"$(sim_last)\"}"
 
 # ---- 2. full parameter discovery: refreshObject on the whole tree for every ONT (queued, runs on next inform)
 log "full discovery via NBI refreshObject"
 sleep 5
-phase discovery
-T0=$(now_ms)
+begin
 rec "$(py queue $NBI 20 '{"name":"refreshObject","objectName":"InternetGatewayDevice"}' | sed 's/^{/{"phase":"discovery_queue",/')"
-until [ "$(py tasks $NBI | sed 's/[^0-9-]//g')" = 0 ]; do
-  sleep 1
-  [ $(( $(now_ms) - T0 )) -gt 600000 ] && { echo "discovery timeout"; break; }
+until [ "$(py tasks $NBI | num)" = 0 ]; do
+  sleep 0.5
+  [ $(( $(now_ms) - P_T0 )) -gt 600000 ] && { echo "discovery timeout"; break; }
 done
-rec "{\"phase\":\"discovery\",\"all_done_ms\":$(( $(now_ms) - T0 )),\"tasks_left\":$(py tasks $NBI | sed 's/[^0-9-]//g'),\"sim\":\"$(sim_last)\"}"
+rec "{\"phase\":\"discovery\",\"tasks_left\":$(py tasks $NBI | num),$(usage),$(mem_json),\"sim\":\"$(sim_last)\"}"
 
 # ---- 3. NBI with N devices in the database (sim keeps running to answer connection requests)
 log "NBI tests"
 sleep 5
-phase nbi
-rec "$(py lookup $NBI 2000 20 | sed 's/^{/{"phase":"nbi_lookup",/')"
-rec "$(py list $NBI 300 10 | sed 's/^{/{"phase":"nbi_list100",/')"
-rec "$(py summon $NBI 300 10 | sed 's/^{/{"phase":"nbi_summon",/')"
+for t in "lookup 2000 20" "list 300 10" "summon 300 10"; do
+  set -- $t
+  begin
+  R=$(py "$1" $NBI "$2" "$3")
+  rec "$(echo "$R" | sed "s/^{/{\"phase\":\"nbi_$1\",$(usage),/")"
+done
 
 # ---- 4. storage
-phase storage
 if [ "$STACK" = rust ]; then
   rec "{\"phase\":\"storage\",\"bytes\":$(docker exec acs sh -c 'cat /data/acs.db /data/acs.db-wal 2>/dev/null | wc -c')}"
 else
@@ -110,12 +128,12 @@ fi
 # ---- 5. sustained inform load at rising rates (N ONTs, interval I -> N/I sessions/s)
 for I in 10 5 2; do
   log "inform load: $N ONTs every ${I}s (~$((N / I))/s)"
-  phase "load_$I"
   start_sim "$N" "$I" BENCH
-  sleep 45
-  rec "{\"phase\":\"load\",\"offered_per_s\":$((N / I)),\"sim\":\"$(sim_last)\"}"
+  sleep 10                      # let the initial BOOTSTRAP wave pass
+  S0=$(sim_last); begin
+  sleep 30
+  M=$(mem_json)
+  rec "{\"phase\":\"load\",\"offered_per_s\":$((N / I)),$(usage),$M,\"sim_start\":\"$S0\",\"sim_end\":\"$(sim_last)\"}"
 done
-phase end
 docker rm -f sim >/dev/null 2>&1
-sleep 3
 log "done -> $OUT"
