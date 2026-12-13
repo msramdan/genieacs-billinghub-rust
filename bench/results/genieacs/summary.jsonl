@@ -1,0 +1,12 @@
+{"phase":"startup","ready_ms":3128}
+{"phase":"idle","wall_ms":10133,"cpu_s":0.16,"cpu_pct":0.8,"acs_rss_mib":393.5,"mongo_rss_mib":168.2}
+{"phase":"onboard","devices":2000,"wall_ms":61690,"cpu_s":25.73,"cpu_pct":20.9,"acs_rss_mib":441.5,"mongo_rss_mib":199.2,"sim":"t=  58s sessions=1993 rpcs=5976 errors=7 cr=0 avg=6215ms max=10564ms"}
+{"phase":"discovery_queue","test": "queue", "requests": 2000, "concurrency": 20, "wall_s": 6.87, "rps": 291.1, "p50_ms": 58.0, "p95_ms": 143.3, "p99_ms": 204.5, "max_ms": 265.8, "mean_ms": 68.2, "status": {"202": 2000}}
+{"phase":"discovery","tasks_left":0,"wall_ms":67138,"cpu_s":47.51,"cpu_pct":35.4,"acs_rss_mib":601.8,"mongo_rss_mib":226.8,"sim":"t= 133s sessions=5548 rpcs=15991 errors=7 cr=0 avg=2736ms max=10564ms"}
+{"phase":"nbi_lookup","wall_ms":6724,"cpu_s":12.95,"cpu_pct":96.3,"test": "lookup", "devices": 2000, "requests": 2000, "concurrency": 20, "wall_s": 6.45, "rps": 310.1, "p50_ms": 61.2, "p95_ms": 114.6, "p99_ms": 197.5, "max_ms": 542.9, "mean_ms": 64.2, "status": {"200": 2000}}
+{"phase":"nbi_list","wall_ms":1514,"cpu_s":2.47,"cpu_pct":81.7,"test": "list", "devices": 2000, "requests": 300, "concurrency": 10, "wall_s": 1.26, "rps": 239.0, "p50_ms": 36.2, "p95_ms": 84.1, "p99_ms": 107.9, "max_ms": 132.4, "mean_ms": 41.1, "status": {"200": 300}}
+{"phase":"nbi_summon","wall_ms":16469,"cpu_s":11.14,"cpu_pct":33.8,"test": "summon", "devices": 2000, "requests": 300, "concurrency": 10, "wall_s": 16.21, "rps": 18.5, "p50_ms": 534.3, "p95_ms": 596.3, "p99_ms": 619.9, "max_ms": 664.2, "mean_ms": 533.0, "status": {"200": 299, "202": 1}}
+{"phase":"storage","mongo":{"data":14445195,"index":372736,"storage":3080192}}
+{"phase":"load","offered_per_s":200,"wall_ms":30229,"cpu_s":45.54,"cpu_pct":75.3,"acs_rss_mib":620.2,"mongo_rss_mib":240.1,"sim_start":"t=   7s sessions=1727 rpcs=1 errors=0 cr=0 avg=2837ms max=5338ms","sim_end":"t=  37s sessions=7557 rpcs=1 errors=0 cr=0 avg=971ms max=6064ms"}
+{"phase":"load","offered_per_s":400,"wall_ms":30294,"cpu_s":52.22,"cpu_pct":86.2,"acs_rss_mib":646.3,"mongo_rss_mib":247.6,"sim_start":"t=   8s sessions=1756 rpcs=0 errors=7 cr=0 avg=3024ms max=5338ms","sim_end":"t=  38s sessions=8874 rpcs=0 errors=19 cr=0 avg=3372ms max=6000ms"}
+{"phase":"load","offered_per_s":1000,"wall_ms":30557,"cpu_s":52.20,"cpu_pct":85.4,"acs_rss_mib":647.1,"mongo_rss_mib":267.0,"sim_start":"t=   7s sessions=1261 rpcs=0 errors=0 cr=0 avg=4347ms max=5996ms","sim_end":"t=  37s sessions=8130 rpcs=0 errors=21 cr=0 avg=6425ms max=8323ms"}

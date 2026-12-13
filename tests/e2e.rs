@@ -115,7 +115,8 @@ async fn full_lifecycle() {
     assert!(faults.as_array().unwrap().iter().any(|f| f["code"] == json!("9008")));
     // GenieACS clients often use the trailing-slash collection URLs
     assert_eq!(nbi_get(&s, "/faults/").await, faults);
-    assert!(nbi_get(&s, "/tasks/").await.is_array());
+    let open = nbi_get(&s, "/tasks/").await;
+    assert!(open.as_array().unwrap().iter().all(|t| t["status"] == json!("pending") || t["status"] == json!("running")));
 
     // 4. getParameterValues + addObject (with values) + deleteObject
     let r = client

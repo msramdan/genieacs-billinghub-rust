@@ -429,6 +429,29 @@ impl Db {
         st.query_map([id], row_param).unwrap().filter_map(Result::ok).collect()
     }
 
+    /// Parameters at or below the given paths (a NBI projection), using the primary-key range instead of reading the
+    /// whole device. Paths may end in "." or "._value"; meta fields ("_id", "_lastInform", ...) are skipped.
+    pub fn get_params_under(&self, id: &str, paths: &[String]) -> Vec<ParamRow> {
+        let c = self.conn.lock();
+        let mut st = c
+            .prepare_cached(
+                "SELECT path,value,type,writable,object,ts FROM params
+                 WHERE device_id=?1 AND (path=?2 OR path=?2||'.' OR (path>=?2||'.' AND path<?2||'/'))",
+            )
+            .unwrap();
+        let mut out: Vec<ParamRow> = Vec::new();
+        for p in paths {
+            let p = p.strip_suffix("._value").unwrap_or(p).trim_end_matches('.');
+            if p.is_empty() || p.starts_with('_') {
+                continue;
+            }
+            out.extend(st.query_map(params![id, p], row_param).unwrap().filter_map(Result::ok));
+        }
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        out.dedup_by(|a, b| a.path == b.path);
+        out
+    }
+
     pub fn get_param(&self, id: &str, path: &str) -> Option<ParamRow> {
         let c = self.conn.lock();
         c.query_row(
@@ -581,6 +604,20 @@ impl Db {
                 st.query_map(params![limit], row_task).unwrap().filter_map(Result::ok).collect()
             }
         }
+    }
+
+    /// Queued tasks only (pending/running), like GenieACS' `tasks` collection where finished tasks disappear.
+    /// Returns (total queued, newest-first page).
+    pub fn list_open_tasks(&self, device_id: Option<&str>, limit: i64) -> (i64, Vec<TaskRow>) {
+        let c = self.conn.lock();
+        let (cond, dev) = match device_id {
+            Some(d) => ("status IN ('pending','running') AND device_id=?1", d),
+            None => ("status IN ('pending','running') AND ?1=?1", ""),
+        };
+        let total = c.query_row(&format!("SELECT COUNT(*) FROM tasks WHERE {cond}"), [dev], |r| r.get(0)).unwrap_or(0);
+        let mut st = c.prepare(&format!("SELECT {TASK_COLS} FROM tasks WHERE {cond} ORDER BY id DESC LIMIT ?2")).unwrap();
+        let rows = st.query_map(params![dev, limit], row_task).unwrap().filter_map(Result::ok).collect();
+        (total, rows)
     }
 
     pub fn delete_task(&self, id: i64) -> bool {

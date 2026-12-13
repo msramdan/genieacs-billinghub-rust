@@ -1,0 +1,12 @@
+{"phase":"startup","ready_ms":832}
+{"phase":"idle","wall_ms":10087,"cpu_s":0.00,"cpu_pct":0.0,"acs_rss_mib":7.6}
+{"phase":"onboard","devices":2000,"wall_ms":5987,"cpu_s":2.37,"cpu_pct":19.8,"acs_rss_mib":41.8,"sim":"t=   3s sessions=759 rpcs=759 errors=0 cr=0 avg=659ms max=2260ms"}
+{"phase":"discovery_queue","test": "queue", "requests": 2000, "concurrency": 20, "wall_s": 1.56, "rps": 1285.1, "p50_ms": 9.8, "p95_ms": 45.3, "p99_ms": 90.7, "max_ms": 164.0, "mean_ms": 15.0, "status": {"202": 2000}}
+{"phase":"discovery","tasks_left":0,"wall_ms":80091,"cpu_s":8.91,"cpu_pct":5.6,"acs_rss_mib":115.7,"sim":"t=  88s sessions=2888 rpcs=3776 errors=0 cr=0 avg=3110ms max=23912ms"}
+{"phase":"nbi_lookup","wall_ms":5663,"cpu_s":6.80,"cpu_pct":60.1,"test": "lookup", "devices": 2000, "requests": 2000, "concurrency": 20, "wall_s": 5.48, "rps": 365.1, "p50_ms": 54.5, "p95_ms": 77.2, "p99_ms": 87.6, "max_ms": 109.6, "mean_ms": 54.5, "status": {"200": 2000}}
+{"phase":"nbi_list","wall_ms":3356,"cpu_s":3.79,"cpu_pct":56.4,"test": "list", "devices": 2000, "requests": 300, "concurrency": 10, "wall_s": 3.17, "rps": 94.5, "p50_ms": 105.8, "p95_ms": 140.2, "p99_ms": 158.4, "max_ms": 167.3, "mean_ms": 105.2, "status": {"200": 300}}
+{"phase":"nbi_summon","wall_ms":913,"cpu_s":0.46,"cpu_pct":25.4,"test": "summon", "devices": 2000, "requests": 300, "concurrency": 10, "wall_s": 0.72, "rps": 418.6, "p50_ms": 11.5, "p95_ms": 103.5, "p99_ms": 114.4, "max_ms": 115.5, "mean_ms": 23.5, "status": {"200": 300}}
+{"phase":"storage","bytes":43924008}
+{"phase":"load","offered_per_s":200,"wall_ms":30111,"cpu_s":6.13,"cpu_pct":10.2,"acs_rss_mib":132.0,"sim_start":"t=   8s sessions=2000 rpcs=2000 errors=0 cr=0 avg=119ms max=374ms","sim_end":"t=  38s sessions=8000 rpcs=2000 errors=0 cr=0 avg=94ms max=388ms"}
+{"phase":"load","offered_per_s":400,"wall_ms":30118,"cpu_s":12.35,"cpu_pct":20.5,"acs_rss_mib":132.4,"sim_start":"t=   8s sessions=3955 rpcs=2000 errors=0 cr=0 avg=90ms max=462ms","sim_end":"t=  38s sessions=15167 rpcs=2000 errors=0 cr=0 avg=109ms max=954ms"}
+{"phase":"load","offered_per_s":1000,"wall_ms":30153,"cpu_s":13.57,"cpu_pct":22.5,"acs_rss_mib":136.4,"sim_start":"t=   8s sessions=5957 rpcs=2000 errors=0 cr=0 avg=331ms max=900ms","sim_end":"t=  38s sessions=26560 rpcs=2000 errors=0 cr=0 avg=733ms max=2324ms"}

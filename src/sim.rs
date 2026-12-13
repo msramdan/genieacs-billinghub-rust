@@ -505,8 +505,10 @@ pub async fn run_device(
                 stats.max_ms.fetch_max(ms, Ordering::Relaxed);
             }
             Err(e) => {
-                stats.errors.fetch_add(1, Ordering::Relaxed);
-                tracing::debug!("sim session error: {e}");
+                let n = stats.errors.fetch_add(1, Ordering::Relaxed);
+                if n < 10 || n % 500 == 0 {
+                    eprintln!("session error #{}: {e:#}", n + 1);
+                }
             }
         }
         let boot = std::mem::take(&mut cpe.lock().await.pending_boot);

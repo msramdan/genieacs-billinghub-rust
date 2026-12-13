@@ -99,7 +99,10 @@ pub fn search_devices(app: &App, q: &Value, projection: Option<&[String]>, sort:
     let page = devs.into_iter().skip(skip).take(limit.unwrap_or(usize::MAX));
     let docs = page
         .map(|d| {
-            let mut params = app.db.get_params(&d.id);
+            let mut params = match projection {
+                Some(p) => app.db.get_params_under(&d.id, p),
+                None => app.db.get_params(&d.id),
+            };
             if want_vp {
                 params.extend(crate::rules::vp_rows(app, &[], Some(&d.id)).into_values());
             }
@@ -180,8 +183,15 @@ async fn list_tasks(State(app): State<Arc<App>>, RawQuery(raw): RawQuery) -> Res
         .and_then(|s| serde_json::from_str::<Value>(s).ok())
         .and_then(|v| v.get("device").and_then(|d| d.as_str()).map(String::from));
     let limit = qget(&q, "limit").and_then(|s| s.parse().ok()).unwrap_or(500);
-    let list: Vec<Value> = app.db.list_tasks(device.as_deref(), limit).iter().map(tasks::task_json).collect();
-    Json(list).into_response()
+    // GenieACS semantics: the NBI task collection holds queued tasks only (finished ones are gone; failures are
+    // in /faults), so billing apps can poll "is anything still pending for this ONT?". History stays in the UI.
+    let (total, rows) = app.db.list_open_tasks(device.as_deref(), limit);
+    let list: Vec<Value> = rows.iter().map(tasks::task_json).collect();
+    let mut r = Json(list).into_response();
+    if let Ok(v) = HeaderValue::from_str(&total.to_string()) {
+        r.headers_mut().insert("total", v);
+    }
+    r
 }
 
 async fn delete_task(State(app): State<Arc<App>>, Path(id): Path<i64>) -> Response {

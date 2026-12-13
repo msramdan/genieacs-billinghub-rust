@@ -31,6 +31,21 @@ sudah memakai GenieACS bisa langsung diarahkan ke sini.
 | UI   | 3000 | Dashboard admin |
 | FS   | 7567 | File firmware untuk RPC Download |
 
+## ⚡ Benchmark vs GenieACS 1.2.16
+
+Diuji di 2 core yang sama dengan 2.000 ONT simulasi ([detail & cara ulang](docs/BENCHMARK.md)):
+
+| | ACS Rust | GenieACS + MongoDB | |
+|---|---|---|---|
+| RAM idle | 7,6 MB | 562 MB | **±74× lebih kecil** |
+| Onboarding 2.000 ONT | 6 dtk | 62 dtk | **±10× lebih cepat** |
+| Summon (connection request) NBI | 419 req/dtk | 18,5 req/dtk | **±23× lebih cepat** |
+| CPU saat 200 inform/dtk | 10% | 75% | **±7× lebih hemat** |
+| Kapasitas inform maks | 687/dtk | 229/dtk | **±3× lebih banyak** |
+| Ukuran instalasi (Docker) | 42 MB | 1,1 GB | **±26× lebih kecil** |
+
+Kalah di: list banyak perangkat via NBI (GenieACS ±2,5× lebih cepat) dan ukuran database (MongoDB terkompresi).
+
 ## Fitur
 
 - **CWMP**: Inform (event BOOTSTRAP/BOOT/PERIODIC/CONNECTION REQUEST), GetParameterValues, GetParameterNames,

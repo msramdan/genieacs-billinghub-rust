@@ -104,6 +104,22 @@ async fn handle(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    // Session handling is synchronous SQLite work. Run it on the blocking pool: on a small VPS/STB tokio has only
+    // one or two async workers, and blocking them stalls every other connection (thousands of ONTs informing at
+    // once then saw multi-second waits and connection resets).
+    // All of it ends at one SQLite connection, so a few workers are enough; more only adds lock contention.
+    static GATE: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    let gate = GATE.get_or_init(|| {
+        let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
+        tokio::sync::Semaphore::new((n * 2).clamp(4, 16))
+    });
+    let Ok(_permit) = gate.acquire().await else { return StatusCode::SERVICE_UNAVAILABLE.into_response() };
+    tokio::task::spawn_blocking(move || handle_sync(&app, addr, &headers, &body))
+        .await
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn handle_sync(app: &Arc<App>, addr: SocketAddr, headers: &HeaderMap, body: &[u8]) -> Response {
     let st = app.settings();
     if !st.cwmp_username.is_empty() {
         let h = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
@@ -115,7 +131,7 @@ async fn handle(
                 .into_response();
         }
     }
-    let text = String::from_utf8_lossy(&body);
+    let text = String::from_utf8_lossy(body);
     let env = match soap::parse(&text) {
         Ok(e) => e,
         Err(e) => {
@@ -124,11 +140,11 @@ async fn handle(
         }
     };
     let conn_key = addr.to_string();
-    let sid = cookie(&headers, "bhacs").or_else(|| app.conn_index.lock().get(&conn_key).cloned());
+    let sid = cookie(headers, "bhacs").or_else(|| app.conn_index.lock().get(&conn_key).cloned());
     match env.msg {
-        CpeMsg::Inform(inf) => start_session(&app, inf, env.id, env.ns, addr, conn_key),
+        CpeMsg::Inform(inf) => start_session(app, inf, env.id, env.ns, addr, conn_key),
         _ => match sid {
-            Some(sid) => continue_session(&app, &sid, env),
+            Some(sid) => continue_session(app, &sid, env),
             None => StatusCode::NO_CONTENT.into_response(),
         },
     }
