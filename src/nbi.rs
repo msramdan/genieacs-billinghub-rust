@@ -43,6 +43,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/health", get(health))
         .layer(axum::extract::DefaultBodyLimit::max(512 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(app.clone(), auth))
+        // gzip only when the client sends `Accept-Encoding: gzip`: device documents are JSON and shrink ~18x, which is
+        // what matters when the ACS sits on a slow uplink (an STB behind a home connection) and billing pulls 50 rows.
+        .layer(tower_http::compression::CompressionLayer::new().gzip(true).quality(tower_http::CompressionLevel::Fastest))
         .with_state(app)
 }
 

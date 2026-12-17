@@ -264,6 +264,20 @@ async fn nbi_basic_auth_and_many_devices() {
     let ids: Vec<&str> = v.as_array().unwrap().iter().map(|d| d["_id"].as_str().unwrap()).collect();
     assert_eq!(ids.len(), 10);
     assert_eq!(ids[0], "FC2F6B-F663NV3a-SIM000019");
+
+    // gzip on request only; same JSON after decompressing
+    let url = format!("http://{}/devices?projection=_id,InternetGatewayDevice.DeviceInfo", s.nbi);
+    let plain = client.get(&url).basic_auth("billing", Some("nbi-pass")).send().await.unwrap();
+    assert!(plain.headers().get("content-encoding").is_none());
+    let plain: Value = plain.json().await.unwrap();
+    let gz = client.get(&url).basic_auth("billing", Some("nbi-pass")).header("accept-encoding", "gzip").send().await.unwrap();
+    assert_eq!(gz.headers().get("content-encoding").unwrap(), "gzip");
+    assert_eq!(gz.headers().get("total").unwrap(), "25", "headers kept");
+    let raw = gz.bytes().await.unwrap();
+    let mut txt = String::new();
+    std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(&raw[..]), &mut txt).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&txt).unwrap(), plain);
+    assert!(raw.len() * 3 < txt.len(), "compressed {} vs {}", raw.len(), txt.len());
 }
 
 async fn login(client: &reqwest::Client, ui: &str, user: &str, pass: &str) -> String {
