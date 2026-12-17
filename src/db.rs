@@ -414,6 +414,10 @@ impl Db {
         let _ = tx.commit();
     }
 
+    pub fn delete_param(&self, id: &str, path: &str) {
+        let _ = self.conn.lock().execute("DELETE FROM params WHERE device_id=?1 AND path=?2", params![id, path]);
+    }
+
     pub fn delete_prefix(&self, id: &str, prefix: &str) {
         let _ = self.conn.lock().execute(
             "DELETE FROM params WHERE device_id=?1 AND substr(path,1,?2)=?3",
@@ -433,10 +437,12 @@ impl Db {
     /// whole device. Paths may end in "." or "._value"; meta fields ("_id", "_lastInform", ...) are skipped.
     pub fn get_params_under(&self, id: &str, paths: &[String]) -> Vec<ParamRow> {
         let c = self.conn.lock();
+        // Satu range scan di primary key (device_id, path): `path` itu sendiri, `path.` dan semua anaknya ada di
+        // [path, path + "/") karena '.' < '/'. Baris lain di rentang itu (mis. "path-x") disaring di bawah.
         let mut st = c
             .prepare_cached(
                 "SELECT path,value,type,writable,object,ts FROM params
-                 WHERE device_id=?1 AND (path=?2 OR path=?2||'.' OR (path>=?2||'.' AND path<?2||'/'))",
+                 WHERE device_id=?1 AND path>=?2 AND path<?2||'/'",
             )
             .unwrap();
         let mut out: Vec<ParamRow> = Vec::new();
@@ -445,7 +451,13 @@ impl Db {
             if p.is_empty() || p.starts_with('_') {
                 continue;
             }
-            out.extend(st.query_map(params![id, p], row_param).unwrap().filter_map(Result::ok));
+            let child = format!("{p}.");
+            out.extend(
+                st.query_map(params![id, p], row_param)
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .filter(|r| r.path == p || r.path.starts_with(&child)),
+            );
         }
         out.sort_by(|a, b| a.path.cmp(&b.path));
         out.dedup_by(|a, b| a.path == b.path);
@@ -808,12 +820,15 @@ impl Db {
         }
         let c = self.conn.lock();
         let like = (0..patterns.len()).map(|i| format!("path LIKE ?{}", i + 2)).collect::<Vec<_>>().join(" OR ");
-        let sql = format!(
-            "SELECT device_id,path,value,type FROM params WHERE object=0 AND (?1 IS NULL OR device_id=?1) AND ({like})"
-        );
+        // Dua bentuk SQL terpisah: `(?1 IS NULL OR device_id=?1)` membuat SQLite tidak memakai primary key, sehingga
+        // pencarian untuk satu perangkat ikut memindai parameter semua perangkat (lambat sekali di NBI per halaman).
+        let sql = match device {
+            Some(_) => format!("SELECT device_id,path,value,type FROM params WHERE device_id=?1 AND object=0 AND ({like})"),
+            None => format!("SELECT device_id,path,value,type FROM params WHERE ?1 IS NULL AND object=0 AND ({like})"),
+        };
         let mut args: Vec<rusqlite::types::Value> = vec![device.map(|d| d.to_string().into()).unwrap_or(rusqlite::types::Value::Null)];
         args.extend(patterns.iter().map(|p| rusqlite::types::Value::from(p.clone())));
-        let mut st = c.prepare(&sql).unwrap();
+        let mut st = c.prepare_cached(&sql).unwrap();
         st.query_map(params_from_iter(args), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
             .unwrap()
             .filter_map(Result::ok)
@@ -900,5 +915,63 @@ impl Db {
         let cutoff = crate::util::now_ms() - fault_keep_days * 86_400_000;
         let _ = c.execute("DELETE FROM faults WHERE ts < ?1", [cutoff]);
         let _ = c.execute("DELETE FROM audit WHERE ts < ?1", [crate::util::now_ms() - 180 * 86_400_000]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vals(pairs: &[(&str, &str)]) -> Vec<(String, String, String)> {
+        pairs.iter().map(|(p, v)| (p.to_string(), v.to_string(), "xsd:string".to_string())).collect()
+    }
+
+    #[test]
+    fn params_under_and_like_stay_per_device() {
+        let db = Db::open(":memory:").unwrap();
+        db.upsert_values("A", &vals(&[("X.WAN.1.IP", "1"), ("X.WAN-x", "2"), ("X.WANDevice.1", "3"), ("X.WAN", "4")]), 1);
+        db.upsert_values("B", &vals(&[("X.WAN.1.IP", "9")]), 1);
+
+        let under: Vec<String> =
+            db.get_params_under("A", &["X.WAN".into()]).into_iter().filter(|p| !p.object).map(|p| p.path).collect();
+        assert_eq!(under, vec!["X.WAN".to_string(), "X.WAN.1.IP".to_string()]);
+        let under_b: Vec<String> =
+            db.get_params_under("B", &["X.WAN.".into()]).into_iter().filter(|p| !p.object).map(|p| p.path).collect();
+        assert_eq!(under_b, vec!["X.WAN.1.IP".to_string()]);
+
+        let one: Vec<String> = db.params_like(&["%.IP".into()], Some("A")).into_iter().map(|r| r.0).collect();
+        assert_eq!(one, vec!["A".to_string()]);
+        let mut all: Vec<String> = db.params_like(&["%.IP".into()], None).into_iter().map(|r| r.0).collect();
+        all.sort();
+        assert_eq!(all, vec!["A".to_string(), "B".to_string()]);
+    }
+
+    /// cargo test --release -- --ignored --nocapture bench_vp_query
+    #[test]
+    #[ignore]
+    fn bench_vp_query() {
+        let db = Db::open(":memory:").unwrap();
+        let devs: Vec<String> = (0..150).map(|i| format!("DEV{i:04}")).collect();
+        for d in &devs {
+            let rows: Vec<(String, String, String)> = (0..3000)
+                .map(|j| (format!("InternetGatewayDevice.LANDevice.1.WLANConfiguration.{}.P{j}", j % 8 + 1), "v".into(), "xsd:string".into()))
+                .collect();
+            db.upsert_values(d, &rows, 1);
+        }
+        let pats: Vec<String> = vec!["%.WLANConfiguration.1.P8".into(), "%.RXPower".into(), "%.WANPPPConnection.%.Username".into()];
+        let t = std::time::Instant::now();
+        for d in devs.iter().take(50) {
+            db.params_like(&pats, Some(d));
+        }
+        let new_ms = t.elapsed().as_millis();
+        let old_sql = "SELECT device_id,path,value,type FROM params WHERE object=0 AND (?1 IS NULL OR device_id=?1) AND (path LIKE ?2 OR path LIKE ?3 OR path LIKE ?4)";
+        let t = std::time::Instant::now();
+        for d in devs.iter().take(50) {
+            let c = db.conn.lock();
+            let mut st = c.prepare_cached(old_sql).unwrap();
+            let n = st.query_map(params![d, pats[0], pats[1], pats[2]], |r| r.get::<_, String>(0)).unwrap().count();
+            assert!(n > 0);
+        }
+        println!("50 perangkat x params_like: baru {new_ms} ms, lama {} ms", t.elapsed().as_millis());
     }
 }

@@ -87,10 +87,6 @@ pub fn pat_match(pat: &str, path: &str) -> bool {
     }
 }
 
-fn to_like(pat: &str) -> String {
-    pat.replace('*', "%")
-}
-
 fn sort_key(path: &str) -> Vec<(u64, String)> {
     path.split('.').map(|s| (s.parse::<u64>().unwrap_or(u64::MAX), s.to_string())).collect()
 }
@@ -136,24 +132,89 @@ pub fn presets(app: &App) -> Vec<(String, PDef)> {
 /// Virtual parameter rows ("VirtualParameters.<name>") for many devices, for NBI queries/projections.
 pub fn vp_rows(app: &App, names: &[String], device: Option<&str>) -> HashMap<(String, String), ParamRow> {
     let defs: Vec<(String, VDef)> = vparams(app).into_iter().filter(|(n, _)| names.is_empty() || names.contains(n)).collect();
-    let mut out = HashMap::new();
     if defs.is_empty() {
-        return out;
+        return HashMap::new();
     }
-    let pats: Vec<String> = defs.iter().flat_map(|(_, d)| d.read.iter().map(|p| to_like(p))).collect();
-    let mut by_dev: HashMap<String, Vec<(String, Option<String>, String)>> = HashMap::new();
-    for (dev, path, val, typ) in app.db.params_like(&pats, device) {
-        by_dev.entry(dev).or_default().push((path, val, typ));
+    let ids: Vec<String> = match device {
+        Some(d) => vec![d.to_string()],
+        None => app.db.list_devices().into_iter().map(|d| d.id).collect(),
+    };
+    let mut out = HashMap::new();
+    for id in ids {
+        for row in vp_rows_for(app, &defs, &id) {
+            out.insert((id.clone(), row.path.clone()), row);
+        }
     }
-    for (dev, rows) in by_dev {
-        for (name, def) in &defs {
-            let it = rows.iter().map(|(p, v, t)| (p.as_str(), v.as_deref(), t.as_str(), 0i64));
-            if let Some((v, t, _)) = vp_value(def, it) {
-                out.insert(
-                    (dev.clone(), format!("{VP_ROOT}{name}")),
-                    ParamRow { path: format!("{VP_ROOT}{name}"), value: Some(v), typ: t, writable: Some(!def.write.is_empty()), object: false, ts: 0 },
-                );
+    out
+}
+
+/// Names of the virtual parameters a NBI projection asks for: `None` = all of them
+/// (no projection, or `VirtualParameters` itself), empty = none.
+pub fn projected_vparams(projection: Option<&[String]>) -> Option<Vec<String>> {
+    let p = projection?;
+    let mut names = Vec::new();
+    for x in p {
+        let x = x.strip_suffix("._value").unwrap_or(x).trim_end_matches('.');
+        if x == "VirtualParameters" {
+            return None;
+        }
+        if let Some(n) = x.strip_prefix(VP_ROOT) {
+            let n = n.split('.').next().unwrap_or(n).to_string();
+            if !n.is_empty() && !names.contains(&n) {
+                names.push(n);
             }
+        }
+    }
+    Some(names)
+}
+
+/// Literal subtrees that hold every path the definitions read (the part of each pattern before its first `*`).
+/// `None` when a pattern starts with `*` and the whole device has to be read.
+fn read_prefixes(defs: &[(String, VDef)]) -> Option<Vec<String>> {
+    let mut pre: Vec<String> = Vec::new();
+    for (_, d) in defs {
+        for pat in &d.read {
+            let lit: Vec<&str> = pat.split('.').take_while(|s| *s != "*").collect();
+            if lit.is_empty() || lit[0].is_empty() {
+                return None;
+            }
+            pre.push(lit.join("."));
+        }
+    }
+    pre.sort();
+    pre.dedup();
+    // drop subtrees already covered by a shorter one
+    let mut out: Vec<String> = Vec::new();
+    for p in pre {
+        if !out.iter().any(|q| p == *q || p.starts_with(&format!("{q}."))) {
+            out.push(p);
+        }
+    }
+    Some(out)
+}
+
+/// Virtual parameter rows of one device. Reads only the subtrees the definitions point at, through the
+/// (device_id, path) primary key, and matches the patterns here instead of with SQL LIKE over every row.
+pub fn vp_rows_for(app: &App, defs: &[(String, VDef)], device: &str) -> Vec<ParamRow> {
+    if defs.is_empty() {
+        return vec![];
+    }
+    let rows = match read_prefixes(defs) {
+        Some(p) => app.db.get_params_under(device, &p),
+        None => app.db.get_params(device),
+    };
+    let mut out = Vec::new();
+    for (name, def) in defs {
+        let it = rows.iter().filter(|r| !r.object).map(|r| (r.path.as_str(), r.value.as_deref(), r.typ.as_str(), 0i64));
+        if let Some((v, t, _)) = vp_value(def, it) {
+            out.push(ParamRow {
+                path: format!("{VP_ROOT}{name}"),
+                value: Some(v),
+                typ: t,
+                writable: Some(!def.write.is_empty()),
+                object: false,
+                ts: 0,
+            });
         }
     }
     out
@@ -454,6 +515,29 @@ mod tests {
         assert_eq!(vp_value(&def, rows.iter().copied()).unwrap().0, "b", "numeric order, skip empty");
         let rows = [("X.1.U", Some("0.0.0.0"), "xsd:string", 0), ("Y.U", Some("y"), "xsd:string", 0)];
         assert_eq!(vp_value(&def, rows.iter().copied()).unwrap().0, "y");
+    }
+    #[test]
+    fn vp_prefixes_and_projection() {
+        let d = |r: &[&str]| VDef { read: r.iter().map(|s| s.to_string()).collect(), ..Default::default() };
+        let defs = vec![
+            ("a".to_string(), d(&["IGD.WANDevice.*.X.RXPower", "IGD.WANDevice.1.Y", "Device.Optical.Interface.*.P"])),
+            ("b".to_string(), d(&["IGD.LANDevice.1.WLANConfiguration.1.SSID", "IGD.WANDeviceX.Z"])),
+        ];
+        assert_eq!(
+            read_prefixes(&defs).unwrap(),
+            vec!["Device.Optical.Interface", "IGD.LANDevice.1.WLANConfiguration.1.SSID", "IGD.WANDevice", "IGD.WANDeviceX.Z"]
+        );
+        assert!(read_prefixes(&[("c".into(), d(&["*.X"]))]).is_none(), "leading wildcard reads the whole device");
+
+        let p = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(projected_vparams(None), None);
+        assert_eq!(projected_vparams(Some(&p(&["_id", "VirtualParameters"]))), None);
+        assert_eq!(projected_vparams(Some(&p(&["VirtualParameters."]))), None);
+        assert_eq!(
+            projected_vparams(Some(&p(&["_id", "VirtualParameters.RXPower", "VirtualParameters.pppoeUsername._value", "VirtualParameters.RXPower"]))),
+            Some(vec!["RXPower".to_string(), "pppoeUsername".to_string()])
+        );
+        assert_eq!(projected_vparams(Some(&p(&["_id", "InternetGatewayDevice.DeviceInfo"]))), Some(vec![]));
     }
     #[test]
     fn genieacs_preset_import() {

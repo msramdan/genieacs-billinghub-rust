@@ -476,3 +476,53 @@ async fn users_settings_virtual_params_presets() {
     let ss: Value = client.get(format!("{ui}/api/settings")).header("cookie", &admin).send().await.unwrap().json().await.unwrap();
     assert_eq!(ss["acsUrl"], json!("http://acs.contoh.id:7547"));
 }
+
+/// Hourly summary refresh when the CPE no longer has some cached instances (a host left the LAN): the rejected
+/// GetParameterValues is split, the vanished names are dropped, the rest is refreshed, and no fault is recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn summary_refresh_drops_vanished_params() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(&dir);
+    c.summary_refresh_secs = 1;
+    let s = start(c).await.unwrap();
+    let cpe = spawn_cpe(&s, 2).await; // 3 LAN hosts
+    let id = "D0608C-F670L-SIM000002";
+    let host = "InternetGatewayDevice.LANDevice.1.Hosts.Host.";
+    let q = enc(&json!({"_id": id}));
+    wait_for("discovery", 10, || async {
+        let v = nbi_get(&s, &format!("/devices/?query={q}&projection=InternetGatewayDevice.LANDevice.1.Hosts")).await;
+        v[0]["InternetGatewayDevice"]["LANDevice"]["1"]["Hosts"]["Host"]["3"]["HostName"]["_value"] == json!("iPhone")
+    })
+    .await;
+
+    {
+        let mut c = cpe.lock().await;
+        c.params.retain(|k, _| !k.starts_with(&format!("{host}2.")) && !k.starts_with(&format!("{host}3.")));
+        c.params.get_mut("InternetGatewayDevice.DeviceInfo.UpTime").unwrap().0 = "7777".into();
+    }
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let acs = format!("http://{}/", s.cwmp);
+    billinghub_acs::sim::run_session(&cpe, &billinghub_acs::sim::device_client(), &acs, &["6 CONNECTION REQUEST".to_string()])
+        .await
+        .unwrap();
+
+    let v = &nbi_get(&s, &format!("/devices/?query={q}&projection=InternetGatewayDevice.LANDevice.1.Hosts,InternetGatewayDevice.DeviceInfo.UpTime")).await[0];
+    assert_eq!(v["InternetGatewayDevice"]["DeviceInfo"]["UpTime"]["_value"], json!(7777), "rest of the summary refreshed");
+    let hosts = &v["InternetGatewayDevice"]["LANDevice"]["1"]["Hosts"]["Host"];
+    assert_eq!(hosts["1"]["HostName"]["_value"], json!("android-phone"));
+    assert!(hosts["2"].get("HostName").is_none() && hosts["3"].get("HostName").is_none(), "vanished hosts dropped: {hosts}");
+    let faults = nbi_get(&s, "/faults").await;
+    assert!(faults.as_array().unwrap().is_empty(), "no fault recorded: {faults}");
+
+    // a second refresh asks only for names that still exist
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    billinghub_acs::sim::run_session(&cpe, &billinghub_acs::sim::device_client(), &acs, &["2 PERIODIC".to_string()])
+        .await
+        .unwrap();
+    assert!(nbi_get(&s, "/faults").await.as_array().unwrap().is_empty());
+
+    // projection of one virtual parameter returns just that one
+    let vp = &nbi_get(&s, &format!("/devices/?query={q}&projection=_id,VirtualParameters.RXPower")).await[0];
+    let keys: Vec<&String> = vp["VirtualParameters"].as_object().expect("virtual parameters").keys().collect();
+    assert_eq!(keys, vec!["RXPower"], "only the projected virtual parameter: {vp}");
+}

@@ -381,6 +381,29 @@ fn on_response(app: &Arc<App>, s: &mut Session, msg: CpeMsg) {
 
 fn on_fault(app: &Arc<App>, s: &mut Session, code: &str, message: &str, detail: &str) {
     let step = s.current.take();
+    // Background summary refresh: one stale name (a Hosts/Process instance that is gone) or a chunk too big for the
+    // CPE makes it reject the whole GetParameterValues. Split the chunk instead of recording the same fault every
+    // hour; a single name the CPE reports as invalid is dropped from the cache so it is not asked for again.
+    if let Some(st) = step.as_ref().filter(|x| x.purpose == Purpose::Summary && x.task_id.is_none()) {
+        if let Rpc::Gpv(names) = &st.rpc {
+            if names.len() > 1 {
+                let (a, b) = names.split_at(names.len() / 2);
+                s.queue.push_front(Step::new(Rpc::Gpv(b.to_vec()), Purpose::Summary));
+                s.queue.push_front(Step::new(Rpc::Gpv(a.to_vec()), Purpose::Summary));
+                tracing::debug!(device = %s.device_id, code, n = names.len(), "summary chunk rejected, splitting");
+                return;
+            }
+            if let Some(name) = names.first() {
+                if code == "9005" {
+                    app.db.delete_param(&s.device_id, name);
+                    tracing::info!(device = %s.device_id, param = %name, "parameter no longer on CPE, removed");
+                } else {
+                    tracing::warn!(device = %s.device_id, param = %name, code, message, "summary read failed");
+                }
+                return;
+            }
+        }
+    }
     let channel = match step.as_ref().map(|x| &x.purpose) {
         Some(Purpose::Task) => "task",
         Some(Purpose::Discovery) => "discovery",

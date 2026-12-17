@@ -78,7 +78,12 @@ pub fn search_devices(app: &App, q: &Value, projection: Option<&[String]>, sort:
     if !vp_names.is_empty() {
         pmap.extend(crate::rules::vp_rows(app, &vp_names, None));
     }
-    let want_vp = projection.map(|p| p.iter().any(|x| x.starts_with("VirtualParameters"))).unwrap_or(true);
+    // Only the virtual parameters the projection asks for, definitions loaded once per request.
+    let vp_defs: Vec<(String, crate::rules::VDef)> = match crate::rules::projected_vparams(projection) {
+        None => crate::rules::vparams(app),
+        Some(names) if names.is_empty() => vec![],
+        Some(names) => crate::rules::vparams(app).into_iter().filter(|(n, _)| names.contains(n)).collect(),
+    };
     let mut devs: Vec<_> = app.db.list_devices().into_iter().filter(|d| query::eval(q, d, &pmap)).collect();
     if let Some(Value::Object(s)) = sort {
         if let Some((k, dir)) = s.iter().next() {
@@ -103,9 +108,7 @@ pub fn search_devices(app: &App, q: &Value, projection: Option<&[String]>, sort:
                 Some(p) => app.db.get_params_under(&d.id, p),
                 None => app.db.get_params(&d.id),
             };
-            if want_vp {
-                params.extend(crate::rules::vp_rows(app, &[], Some(&d.id)).into_values());
-            }
+            params.extend(crate::rules::vp_rows_for(app, &vp_defs, &d.id));
             query::device_doc(&d, &params, projection)
         })
         .collect();
