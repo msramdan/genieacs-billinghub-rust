@@ -522,6 +522,17 @@ fn on_fault(app: &Arc<App>, s: &mut Session, code: &str, message: &str, detail: 
             return;
         }
     }
+    // Preset values rejected as a whole: set them one by one; only a value rejected alone is a fault.
+    if let Some(st) = step.as_ref().filter(|x| x.purpose == Purpose::Preset && x.task_id.is_none()) {
+        if let Rpc::Spv(vals) = &st.rpc {
+            if vals.len() > 1 {
+                for v in vals.iter().rev() {
+                    s.queue.push_front(Step::new(Rpc::Spv(vec![v.clone()]), Purpose::Preset));
+                }
+                return;
+            }
+        }
+    }
     // Background GetParameterNames of a host / WiFi-client subtree the CPE refuses: nothing to record.
     if let Some(Rpc::Gpn { path, .. }) = step.as_ref().filter(|x| x.purpose == Purpose::Summary && x.task_id.is_none()).map(|x| &x.rpc) {
         tracing::debug!(device = %s.device_id, path = %path, code, "subtree discovery rejected");

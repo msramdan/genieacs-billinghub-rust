@@ -626,14 +626,17 @@ fn event_matches(want: &[String], got: &[String]) -> bool {
 
 /// Steps contributed by matching presets for this inform.
 pub fn preset_steps(app: &App, device_id: &str, events: &[String]) -> Vec<Step> {
-    let list = presets(app);
+    // only enabled presets for this inform's events: nothing is read from the database otherwise
+    let list: Vec<(String, PDef)> = presets(app).into_iter().filter(|(_, p)| p.enabled && event_matches(&p.events, events)).collect();
     if list.is_empty() {
         return vec![];
     }
     let Some(dev) = app.db.get_device(device_id) else { return vec![] };
     let params = app.db.get_params(device_id);
     let mut pmap: crate::query::ParamMap = params.iter().map(|p| ((device_id.to_string(), p.path.clone()), p.clone())).collect();
-    pmap.extend(vp_rows(app, &[], Some(device_id)));
+    if list.iter().any(|(_, p)| p.precondition.to_string().contains(VP_ROOT)) {
+        pmap.extend(vp_rows(app, &[], Some(device_id)));
+    }
     let mut spv: Vec<(String, String, String)> = Vec::new();
     let mut steps = Vec::new();
     let mut tags = dev.tags.clone();
@@ -853,7 +856,77 @@ fn legacy_defaults_v1() -> Vec<(&'static str, Value)> {
     ]
 }
 
+/// Remote web / SSH access from WAN as the GenieACS BillingHub `default` provision set it per vendor (Huawei
+/// AclServices, ZTE IPV4ServiceControl, FiberHome ACL). Shipped DISABLED: it opens the ONT management to the
+/// WAN side; enable it in the dashboard when the network needs it. Each applies only when the ONT has the
+/// parameters (`$exists`), and only changed values are sent.
+pub fn default_presets() -> Vec<(&'static str, Value)> {
+    let ex = |paths: &[&str]| -> Value { json!({"$and": paths.iter().map(|p| json!({*p: {"$exists": true}})).collect::<Vec<_>>()}) };
+    let val = |n: &str, v: &str, t: &str| json!({"type": "value", "name": n, "value": v, "valueType": t});
+    const HW: &str = "InternetGatewayDevice.X_HW_Security.";
+    const ZTE: &str = "InternetGatewayDevice.Firewall.X_ZTE-COM_ServiceControl.IPV4ServiceControl.1.";
+    const FH: &str = "InternetGatewayDevice.";
+    vec![
+        (
+            "vendor-huawei-remote",
+            json!({"description": "Huawei: buka akses web/SSH/Telnet dari WAN (AclServices), firewall Custom, balas ping (provision default GenieACS)", "enabled": false, "weight": 10,
+                "precondition": ex(&[&format!("{HW}AclServices.HTTPWanEnable"), &format!("{HW}AclServices.SSHWanEnable"), &format!("{HW}AclServices.TELNETWanEnable")]),
+                "events": [], "actions": [
+                    val(&format!("{HW}AclServices.SSHWanEnable"), "true", "xsd:boolean"),
+                    val(&format!("{HW}AclServices.HTTPWanEnable"), "true", "xsd:boolean"),
+                    val(&format!("{HW}AclServices.TELNETWanEnable"), "true", "xsd:boolean"),
+                ]}),
+        ),
+        (
+            "vendor-huawei-firewall",
+            json!({"description": "Huawei: level firewall Custom dan ICMP echo reply (provision default GenieACS)", "enabled": false, "weight": 11,
+                "precondition": ex(&[&format!("{HW}X_HW_FirewallLevel"), &format!("{HW}Dosfilter.IcmpEchoReplyEn")]),
+                "events": [], "actions": [
+                    val(&format!("{HW}X_HW_FirewallLevel"), "Custom", "xsd:string"),
+                    val(&format!("{HW}Dosfilter.IcmpEchoReplyEn"), "0", "xsd:string"),
+                ]}),
+        ),
+        (
+            "vendor-zte-remote",
+            json!({"description": "ZTE: akses web dari WAN (IPV4ServiceControl.1 HTTP, WAN_ALL) (provision default GenieACS)", "enabled": false, "weight": 10,
+                "precondition": ex(&[&format!("{ZTE}ServiceType"), &format!("{ZTE}Ingress"), &format!("{ZTE}Enable")]),
+                "events": [], "actions": [
+                    val(&format!("{ZTE}ServiceType"), "HTTP", "xsd:string"),
+                    val(&format!("{ZTE}Ingress"), "WAN_ALL", "xsd:string"),
+                    val(&format!("{ZTE}Enable"), "true", "xsd:boolean"),
+                ]}),
+        ),
+        (
+            "vendor-fiberhome-remote",
+            json!({"description": "FiberHome: ACL + remote web login dari WAN (provision default GenieACS)", "enabled": false, "weight": 10,
+                "precondition": ex(&[&format!("{FH}X_FH_ACL.Enable"), &format!("{FH}X_FH_FireWall.REMOTEACCEnable"), &format!("{FH}X_FH_Remoteweblogin.webloginenable")]),
+                "events": [], "actions": [
+                    val(&format!("{FH}X_FH_ACL.Enable"), "1", "xsd:unsignedInt"),
+                    val(&format!("{FH}X_FH_FireWall.REMOTEACCEnable"), "true", "xsd:boolean"),
+                    val(&format!("{FH}X_FH_Remoteweblogin.webloginenable"), "1", "xsd:string"),
+                ]}),
+        ),
+    ]
+}
+
+/// Add the built-in presets that are missing, once per revision (an admin's deletion sticks).
+fn seed_presets(app: &App) {
+    const REV: u32 = 1;
+    let rev: u32 = app.db.get_settings().get("presetDefaultsRev").and_then(|v| v.parse().ok()).unwrap_or(0);
+    if rev >= REV {
+        return;
+    }
+    let have: std::collections::HashSet<String> = app.db.list_rules("preset").into_iter().map(|(n, _)| n).collect();
+    for (n, p) in default_presets() {
+        if !have.contains(n) {
+            app.db.put_rule("preset", n, &p);
+        }
+    }
+    app.db.set_setting("presetDefaultsRev", &REV.to_string());
+}
+
 pub fn seed_defaults(app: &App) {
+    seed_presets(app);
     if app.db.count_rules("vparam") == 0 {
         for (n, d) in default_vparams() {
             app.db.put_rule("vparam", n, &d);
@@ -1272,6 +1345,43 @@ mod tests {
         println!("baca baris VP {load_ms} ms ({nrows} baris), baca+hitung {} ms, {} pola", t.elapsed().as_millis(), pats.len());
         assert_eq!(one, 1);
         println!("{n} perangkat ({rows} param/perangkat): semua VP {all_ms} ms, cari pppoeUsername {search_ms} ms, satu perangkat {one_ms} us");
+    }
+
+
+    #[test]
+    fn vendor_presets_ship_disabled_and_send_only_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::Config::default();
+        cfg.db_path = dir.path().join("t.db").display().to_string();
+        let app = crate::app::App::new(cfg).unwrap();
+        let id = "00259E-EG8145V5-X1";
+        app.db
+            .inform_device(&crate::db::InformInfo { id, oui: "00259E", product_class: "EG8145V5", serial: "X1", manufacturer: "Huawei", ip: "", root: "InternetGatewayDevice.", boot: false, bootstrap: false, now: 1 })
+            .unwrap();
+        let hw = "InternetGatewayDevice.X_HW_Security.AclServices.";
+        let rows: Vec<(String, String, String)> = [("HTTPWanEnable", "false"), ("SSHWanEnable", "true"), ("TELNETWanEnable", "false")].iter().map(|(k, v)| (format!("{hw}{k}"), v.to_string(), "xsd:boolean".into())).collect();
+        app.db.upsert_values(id, &rows, 1);
+        let ev = ["2 PERIODIC".to_string()];
+        assert!(presets(&app).iter().any(|(n, p)| n == "vendor-huawei-remote" && !p.enabled), "seeded, disabled");
+        assert!(preset_steps(&app, id, &ev).is_empty(), "disabled presets do nothing");
+        let mut p = app.db.list_rules("preset").into_iter().find(|(n, _)| n == "vendor-huawei-remote").unwrap().1;
+        p["enabled"] = json!(true);
+        app.db.put_rule("preset", "vendor-huawei-remote", &p);
+        let steps = preset_steps(&app, id, &ev);
+        match &steps[0].rpc {
+            Rpc::Spv(v) => assert_eq!(v.iter().map(|x| x.0.rsplit('.').next().unwrap()).collect::<Vec<_>>(), vec!["HTTPWanEnable", "TELNETWanEnable"]),
+            r => panic!("{r:?}"),
+        }
+        // a ZTE without the Huawei parameters: nothing
+        let z = "D0608C-F670L-Z1";
+        app.db
+            .inform_device(&crate::db::InformInfo { id: z, oui: "D0608C", product_class: "F670L", serial: "Z1", manufacturer: "ZTE", ip: "", root: "InternetGatewayDevice.", boot: false, bootstrap: false, now: 1 })
+            .unwrap();
+        assert!(preset_steps(&app, z, &ev).is_empty());
+        // deleting a built-in preset sticks across restarts
+        app.db.delete_rule("preset", "vendor-zte-remote");
+        seed_presets(&app);
+        assert!(!presets(&app).iter().any(|(n, _)| n == "vendor-zte-remote"));
     }
 
 }
