@@ -160,7 +160,7 @@ Dashboard bisa dibuka dari HP, dan ada mode **terang/gelap** (tombol ☀/☾ di 
 |---|---|
 | **Dashboard tidak bisa dibuka** | Cek service (`systemctl status billinghub-acs` atau `docker compose ps`). Cek port 3000 di firewall dan security group VPS. |
 | **ONT tidak muncul** | 1) Port 7547 tertutup (firewall, security group, atau diblokir ISP; coba port lain). 2) ACS URL di ONT salah ketik (harus `http://`, bukan `https://`, dan ada `:7547`). 3) WAN TR-069 ONT tidak bisa mengakses server. 4) ACS Username/Password di ONT terisi padahal *CWMP auth* kosong, atau sebaliknya. Lihat log: `journalctl -u billinghub-acs -f`. |
-| **Summon gagal, `timeout`** | ACS tidak bisa menghubungi ONT, biasanya karena ONT di balik NAT. **Ini normal.** Perintah tetap masuk antrian dan dijalankan saat ONT melapor berikutnya. Percepat dengan *Periodic inform* `300`. |
+| **Summon gagal, `timeout`** | ACS tidak bisa menghubungi ONT, biasanya karena ONT di balik NAT. **Ini normal.** Perintah tetap masuk antrian dan dijalankan saat ONT melapor berikutnya. Percepat dengan *Periodic inform* `300`, atau supaya Summon langsung jalan, pasang 👉 [L2TP Summon lewat MikroTik](l2tp-summon.md). |
 | **Summon gagal, `401`** | Password connection request belum terpasang di ONT. Tunggu satu kali inform, karena ACS memasangnya otomatis. |
 | **Task gagal, kode `9005` / `9007`** | Nama parameter tidak ada atau nilai tidak valid untuk ONT tersebut. Cek nama yang benar di tab **Parameter** perangkat. |
 | **Semua ONT tiba-tiba offline** | Cek jam server (`date`), terutama di STB. Cek juga koneksi internet server. |

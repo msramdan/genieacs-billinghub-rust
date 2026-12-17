@@ -16,6 +16,8 @@ sudah memakai GenieACS bisa langsung diarahkan ke sini.
 
 **2. Setelah terpasang**, ikuti [docs/setelah-install.md](docs/setelah-install.md): login, menyambungkan ONT dan billing, MikroTik, dan troubleshooting.
 
+**3. ACS di VPS dan Summon sering `timeout`?** Sambungkan MikroTik lewat L2TP: [docs/l2tp-summon.md](docs/l2tp-summon.md).
+
 > 💡 **Sudah biasa pakai Linux?** Untuk Ubuntu/Debian/Armbian, intinya cuma satu perintah ini
 > (sama dengan langkah 3 di panduan Ubuntu & STB):
 > ```bash
@@ -30,6 +32,7 @@ sudah memakai GenieACS bisa langsung diarahkan ke sini.
 | NBI  | 7557 | REST API kompatibel GenieACS untuk billing |
 | UI   | 3000 | Dashboard admin |
 | FS   | 7567 | File firmware untuk RPC Download |
+| L2TP | 1701/udp | Opsional — tunnel dari MikroTik agar **Summon** ke modem di balik NAT langsung jalan ([panduan](docs/l2tp-summon.md)) |
 
 ## ⚡ Benchmark vs GenieACS 1.2.16
 

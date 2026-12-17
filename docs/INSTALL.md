@@ -30,6 +30,7 @@ ACS ini memakai **4 port**:
 | **3000** | UI | Anda, untuk membuka dashboard di browser | ✅ Ya, atau batasi ke IP kantor |
 | **7557** | NBI | Aplikasi billing | ⚠️ Hanya untuk IP server billing |
 | **7567** | File | ONT mengunduh firmware | Hanya jika memakai fitur upgrade firmware |
+| **1701/udp** | L2TP | Tunnel dari MikroTik untuk Summon ([panduan](l2tp-summon.md)) | Hanya jika ACS di VPS dan memakai L2TP |
 
 Kebutuhan minimal:
 

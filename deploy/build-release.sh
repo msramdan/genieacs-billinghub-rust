@@ -24,10 +24,10 @@ docker run --rm -v "$SRC:/io" -v bhacs-zig-cargo:/usr/local/cargo/registry -v bh
       case \$t in x86_64*) a=x86_64;; aarch64*) a=aarch64;; armv7*) a=armv7;; esac
       d=/tmp/billinghub-acs-\$a; rm -rf \$d; mkdir -p \$d
       cp /target/\$t/release/billinghub-acs /target/\$t/release/cpe-sim \$d/
-      cp deploy/install.sh deploy/billinghub-acs.service config.example.toml \$d/
+      cp deploy/install.sh deploy/setup-l2tp.sh deploy/billinghub-acs.service config.example.toml \$d/
       cp -r docs \$d/docs
       echo $VER > \$d/VERSION
-      chmod 755 \$d/billinghub-acs \$d/cpe-sim \$d/install.sh
+      chmod 755 \$d/billinghub-acs \$d/cpe-sim \$d/install.sh \$d/setup-l2tp.sh
       tar -C /tmp -czf /io/dist/billinghub-acs-\$a.tar.gz billinghub-acs-\$a
     done
     cd /io/dist && sha256sum billinghub-acs-*.tar.gz > SHA256SUMS
