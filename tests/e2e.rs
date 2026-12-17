@@ -568,3 +568,90 @@ async fn discovery_skips_names_the_cpe_cannot_read() {
     let faults = nbi_get(&s, "/faults").await;
     assert!(faults.as_array().unwrap().is_empty(), "no fault recorded: {faults}");
 }
+
+/// Real ONT families seen in the field, one simulated CPE each: what billing reads through the NBI
+/// (VirtualParameters) must match what the GenieACS scripts returned, and optical readings must refresh.
+#[tokio::test]
+async fn ont_families_virtual_parameters_like_genieacs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(&dir);
+    c.summary_refresh_secs = 1;
+    let s = start(c).await.unwrap();
+    const IGD: &str = "InternetGatewayDevice.";
+    let set = |sim: &mut SimCpe, p: &str, v: &str, t: &str| {
+        sim.params.insert(format!("{IGD}{p}"), (v.to_string(), format!("xsd:{t}"), false));
+    };
+    // (serial prefix, idx, how the family reports PON readings)
+    let mut cpes = Vec::new();
+    let mut wifi_clients = std::collections::HashMap::new();
+    for (prefix, idx) in [("EPON", 0usize), ("GTHREE", 1), ("GMTWO", 2), ("HWGPON", 3)] {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cr = format!("http://{}/cr", l.local_addr().unwrap());
+        let acs = format!("http://{}/", s.cwmp);
+        let mut sim = SimCpe::new(idx, prefix, &cr, &acs);
+        sim.params.retain(|k, _| !k.contains("X_GponInterafceConfig"));
+        match prefix {
+            // ZL-2113X / GS3101-XPON: CT-COM EPON object, raw 0.1 uW and raw temperature
+            "EPON" => {
+                set(&mut sim, "WANDevice.1.X_CT-COM_EponInterfaceConfig.RXPower", "40", "unsignedInt");
+                set(&mut sim, "WANDevice.1.X_CT-COM_EponInterfaceConfig.TransceiverTemperature", "10957", "unsignedInt");
+                set(&mut sim, "WANDevice.1.WANCommonInterfaceConfig.WANAccessType", "EPON", "string");
+            }
+            // G300L: dBm string under DeviceInfo, the GPON object exists but is empty
+            "GTHREE" => {
+                set(&mut sim, "DeviceInfo.XponInterface.RXPower", "-14.012095 dBm", "string");
+                set(&mut sim, "WANDevice.1.X_GponInterafceConfig.RXPower", "", "string");
+            }
+            // GM220-S: lists a name it then refuses to read
+            "GMTWO" => {
+                set(&mut sim, "WANDevice.1.X_CT-COM_GponInterfaceConfig.RXPower", "116", "unsignedInt");
+                set(&mut sim, "DeviceInfo.X_Broken", "x", "string");
+                sim.unreadable.insert(format!("{IGD}DeviceInfo.X_Broken"));
+            }
+            // Huawei-style GPON object already in dBm
+            _ => set(&mut sim, "WANDevice.1.X_GponInterafceConfig.RXPower", "-21.3", "string"),
+        }
+        set(&mut sim, "LANDevice.1.WLANConfiguration.2.TotalAssociations", "2", "unsignedInt");
+        let clients: i64 = sim.params.iter().filter(|(k, _)| k.ends_with(".TotalAssociations")).map(|(_, v)| v.0.parse::<i64>().unwrap()).sum();
+        wifi_clients.insert(prefix, clients);
+        let cpe = Arc::new(Mutex::new(sim));
+        tokio::spawn(run_device(cpe.clone(), l, reqwest::Client::new(), acs, Duration::from_secs(3600), Arc::new(SimStats::default())));
+        cpes.push((prefix, cpe));
+    }
+    wait_for("all four discovered", 15, || async {
+        let v = nbi_get(&s, "/devices/?projection=_id,VirtualParameters.getdeviceuptime").await;
+        v.as_array().map(|a| a.len() == 4 && a.iter().all(|d| d["VirtualParameters"]["getdeviceuptime"]["_value"].is_string())).unwrap_or(false)
+    })
+    .await;
+
+    let vp = |v: &Value, n: &str| v["VirtualParameters"][n]["_value"].clone();
+    let docs = nbi_get(&s, "/devices/?projection=_id,VirtualParameters").await;
+    let by = |p: &str| docs.as_array().unwrap().iter().find(|d| d["_id"].as_str().unwrap().contains(p)).unwrap().clone();
+    let (epon, g3, gm, hw) = (by("EPON"), by("GTHREE"), by("GMTWO"), by("HWGPON"));
+    assert_eq!(vp(&epon, "RXPower"), json!("-23.97"), "EPON raw converted: {epon}");
+    assert_eq!(vp(&g3, "RXPower"), json!("-14.01"), "G300L unit stripped: {g3}");
+    assert_eq!(vp(&gm, "RXPower"), json!("-19.35"), "GM220 raw converted (GenieACS ceil to 0.01): {gm}");
+    assert_eq!(vp(&hw, "RXPower"), json!("-21.30"), "dBm kept: {hw}");
+    assert_eq!(vp(&epon, "getponmode"), json!("EPON"));
+    let t: i64 = vp(&epon, "gettemp").as_str().unwrap().parse().unwrap();
+    assert!((38..=44).contains(&t), "temperature converted: {epon}");
+    assert!(vp(&epon, "getdeviceuptime").as_str().unwrap().contains("d "), "uptime formatted: {epon}");
+    assert_eq!(vp(&epon, "activedevices"), json!(wifi_clients["EPON"]), "WiFi clients summed over all SSIDs: {epon}");
+    assert!(wifi_clients["EPON"] > 2, "SSID 1 and SSID 2 both counted");
+    for n in ["pppoeUsername", "pppoeIP", "getSerialNumber", "displayMac", "pppoeUsername2"] {
+        assert!(vp(&epon, n).is_string(), "{n} present: {epon}");
+    }
+    let faults = nbi_get(&s, "/faults").await;
+    assert!(faults.as_array().unwrap().is_empty(), "GM220 unreadable name gives no fault: {faults}");
+
+    // hourly refresh picks up a new optical reading
+    let (_, epon_cpe) = cpes.iter().find(|(p, _)| *p == "EPON").unwrap();
+    epon_cpe.lock().await.params.get_mut(&format!("{IGD}WANDevice.1.X_CT-COM_EponInterfaceConfig.RXPower")).unwrap().0 = "157".into();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let acs = format!("http://{}/", s.cwmp);
+    billinghub_acs::sim::run_session(epon_cpe, &billinghub_acs::sim::device_client(), &acs, &["2 PERIODIC".to_string()]).await.unwrap();
+    let id = epon["_id"].as_str().unwrap();
+    let q = enc(&json!({"_id": id}));
+    let v = &nbi_get(&s, &format!("/devices/?query={q}&projection=VirtualParameters.RXPower")).await[0];
+    assert_eq!(vp(v, "RXPower"), json!("-18.04"), "RX power refreshed: {v}");
+}

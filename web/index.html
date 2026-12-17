@@ -1647,7 +1647,7 @@ const EVENTS = [["0 BOOTSTRAP", "Bootstrap (pertama kali)"], ["1 BOOT", "Boot / 
 async function loadRules() {
   const [vp, pr] = await Promise.all([api("/vparams"), api("/presets")]); const ad = can("admin");
   S.vps = vp.data; S.presets = pr.data;
-  $("#vpList").innerHTML = vp.data.map((v, i) => `<div class="rule"><div class="rule-h"><b>${esc(v.name)}</b>${v.write.length ? '<span class="pill ok">baca/tulis</span>' : '<span class="pill mute">baca</span>'}
+  $("#vpList").innerHTML = vp.data.map((v, i) => `<div class="rule"><div class="rule-h"><b>${esc(v.name)}</b>${v.write.length ? '<span class="pill ok">baca/tulis</span>' : '<span class="pill mute">baca</span>'}${v.format ? `<span class="pill mute">${esc(v.format)}</span>` : ""}
     ${ad ? `<div class="end"><button class="btn sm icon ghost" data-vpe="${i}" title="Ubah">${ic("edit")}</button><button class="btn sm icon ghost danger" data-vpd="${i}" title="Hapus">${ic("trash")}</button></div>` : ""}</div>
     <div class="dim">${esc(v.description || "—")}</div><div class="faint mono" style="font-size:11px">${v.read.length} path kandidat · contoh <span title="${esc(v.read.join("\n"))}">${esc(v.read[0].split(".").slice(-3).join("."))}</span></div></div>`).join("") || `<div class="faint">Belum ada parameter virtual.</div>`;
   $("#presetList").innerHTML = pr.data.map((p, i) => `<div class="rule"><div class="rule-h"><b>${esc(p.name)}</b>${p.enabled ? '<span class="pill ok">aktif</span>' : '<span class="pill mute">nonaktif</span>'}<span class="faint mono" style="font-size:11px">bobot ${p.weight}</span>
@@ -1658,17 +1658,19 @@ async function loadRules() {
     <div class="mono" style="font-size:11.5px">${p.actions.map(a => `${a.type === "value" ? "set" : a.type} ${esc(a.name)}${a.type === "value" ? " = " + (/pass/i.test(a.name) ? "••••" : esc(a.value)) : ""}`).join("<br>")}</div></div>`).join("")
     || `<div class="empty" style="grid-column:1/-1;padding:30px"><b>Belum ada preset</b>Contoh: set periodic inform 300 detik untuk tag <span class="mono">pelanggan-baru</span> saat bootstrap, atau tag otomatis ONT model tertentu.</div>`;
 }
+const VP_FORMATS = [["", "Tanpa konversi (nilai apa adanya)"], ["dbm", "dBm — redaman optik (nilai mentah 0,1 µW diubah)"], ["temp", "Suhu °C — nilai mentah transceiver diubah"], ["duration", "Durasi — detik jadi 1d 02:03:04"], ["ponmode", "Mode PON — GPON / EPON / Ethernet"], ["serial", "Serial — kode vendor hex jadi teks"], ["sum", "Jumlah — total semua nilai yang cocok"]];
 function vpForm(v) {
   return formDialog({ title: v ? `Ubah ${v.name}` : "Parameter virtual baru", large: true, html: `
     <div class="fgrid"><label class="field"><span class="label">Nama</span><input class="input mono" name="name" value="${esc(v ? v.name : "")}" ${v ? "readonly" : ""} required placeholder="mis. ponMac"></label>
     <label class="field" style="grid-column:span 2"><span class="label">Keterangan</span><input class="input" name="description" value="${esc(v ? v.description : "")}"></label></div>
     <label class="field"><span class="label">Path baca · satu per baris, urut prioritas</span><textarea class="input mono" name="read" rows="5" required placeholder="InternetGatewayDevice.WANDevice.*.WANConnectionDevice.*.WANPPPConnection.*.Username">${esc(v ? v.read.join("\n") : "")}</textarea><small><span class="mono">*</span> = satu segmen apa saja. Nilai pertama yang tidak kosong dipakai.</small></label>
     <label class="field"><span class="label">Path tulis · kosong = hanya-baca</span><textarea class="input mono" name="write" rows="3">${esc(v ? v.write.join("\n") : "")}</textarea><small>Saat billing set VirtualParameters.${esc(v ? v.name : "x")}, semua parameter yang cocok diubah.</small></label>
-    <label class="field"><span class="label">Abaikan nilai</span><input class="input mono" name="ignore" value="${esc(v ? v.ignore.join(", ") : "")}" placeholder="0.0.0.0, (hidden)"></label>`,
+    <div class="fgrid"><label class="field"><span class="label">Abaikan nilai</span><input class="input mono" name="ignore" value="${esc(v ? v.ignore.join(", ") : "")}" placeholder="0.0.0.0, (hidden)"></label>
+    <label class="field" style="grid-column:span 2"><span class="label">Konversi nilai</span><select class="input" name="format">${VP_FORMATS.map(([k, l]) => `<option value="${k}" ${(v && v.format || "") === k ? "selected" : ""}>${esc(l)}</option>`).join("")}</select></label></div>`,
     submit: async f => {
       const lines = s => s.split("\n").map(x => x.trim()).filter(Boolean);
       const name = f.name.value.trim(); if (!name) throw new Error("Nama wajib diisi");
-      await api("/vparams/" + encodeURIComponent(name), { method: "PUT", body: { description: f.description.value.trim(), read: lines(f.read.value), write: lines(f.write.value), ignore: f.ignore.value.split(",").map(x => x.trim()).filter(Boolean) } });
+      await api("/vparams/" + encodeURIComponent(name), { method: "PUT", body: { description: f.description.value.trim(), read: lines(f.read.value), write: lines(f.write.value), ignore: f.ignore.value.split(",").map(x => x.trim()).filter(Boolean), format: f.format.value } });
       toast("Parameter virtual disimpan", name); loadRules();
     } });
 }

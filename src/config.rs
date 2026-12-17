@@ -91,6 +91,8 @@ impl Default for Config {
                 "DeviceInfo.".into(),
                 "ManagementServer.".into(),
                 "WANDevice.1.WANConnectionDevice.".into(),
+                // vendor PON objects: RX power / transceiver temperature (X_GponInterafceConfig, X_CT-COM_Epon..)
+                "WANDevice.1.X_".into(),
                 "LANDevice.1.WLANConfiguration.".into(),
                 "LANDevice.1.Hosts.".into(),
             ],
