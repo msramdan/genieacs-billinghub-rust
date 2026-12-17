@@ -489,6 +489,7 @@ dialog::backdrop{background:rgba(5,6,4,.55)}
   <symbol id="i-key" viewBox="0 0 16 16"><circle cx="5" cy="10.5" r="2.8"/><path d="M7 8.5L13.5 2M11 4.5l1.8 1.8"/></symbol>
   <symbol id="i-globe" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M2 8h12M8 2c1.8 2 2.6 4 2.6 6S9.8 12 8 14M8 2C6.2 4 5.4 6 5.4 8s.8 4 2.6 6"/></symbol>
   <symbol id="i-wifi" viewBox="0 0 16 16"><path d="M1.8 6.2a9 9 0 0 1 12.4 0M4 8.6a5.8 5.8 0 0 1 8 0M6.2 11a2.6 2.6 0 0 1 3.6 0"/><circle cx="8" cy="13" r=".5"/></symbol>
+  <symbol id="i-vpn" viewBox="0 0 16 16"><path d="M1.8 13.5V8.2a6.2 6.2 0 0 1 12.4 0v5.3"/><path d="M5 13.5V8.2a3 3 0 0 1 6 0v5.3"/><path d="M1 13.5h14"/></symbol>
   <symbol id="i-tree" viewBox="0 0 16 16"><rect x="1.8" y="2" width="4.5" height="3.5" rx=".8"/><rect x="9.7" y="6.3" width="4.5" height="3.5" rx=".8"/><rect x="9.7" y="11" width="4.5" height="3.5" rx=".8"/><path d="M4 5.5v7.2h5.7M4 8h5.7"/></symbol>
 </svg>
 
@@ -539,6 +540,7 @@ dialog::backdrop{background:rgba(5,6,4,.55)}
       <button data-view="conn"><svg class="i"><use href="#i-plug"/></svg>Koneksi CWMP &amp; NBI</button>
       <button data-view="rules"><svg class="i"><use href="#i-layers"/></svg>Preset &amp; parameter virtual</button>
       <button data-view="files"><svg class="i"><use href="#i-file"/></svg>File &amp; firmware</button>
+      <button data-view="vpn" data-role="admin"><svg class="i"><use href="#i-vpn"/></svg>VPN L2TP<span class="cnt" id="nVpn"></span></button>
       <div class="label" data-role="admin">Admin</div>
       <button data-view="users" data-role="admin"><svg class="i"><use href="#i-users"/></svg>Pengguna</button>
       <button data-view="audit" data-role="admin"><svg class="i"><use href="#i-list"/></svg>Log aktivitas</button>
@@ -673,6 +675,16 @@ dialog::backdrop{background:rgba(5,6,4,.55)}
         <div class="fend" style="margin-top:14px"><button class="btn primary"><svg class="i ico"><use href="#i-up"/></svg><svg class="i spin"><use href="#i-spin"/></svg>Unggah</button></div>
       </form>
       <div class="tbl-wrap stack"><table><thead><tr><th>Nama</th><th>Ukuran</th><th>Jenis</th><th>Model / versi</th><th>Diunggah</th><th></th></tr></thead><tbody id="fileRows"></tbody></table></div>
+    </div>
+
+    <!-- VPN L2TP (MikroTik -> ACS tunnel for Summon) -->
+    <div class="page" data-page="vpn" hidden>
+      <div id="vpnBody"></div>
+      <form class="panel sec" id="vpnPing">
+        <div class="panel-h"><h3>Tes ke modem</h3><p>Ping IP modem dari server ACS. Kalau ada balasan, Summon ke modem itu bisa jalan.</p></div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap"><input class="input mono" name="host" placeholder="IP modem, mis. 10.195.0.25" autocomplete="off" spellcheck="false" style="max-width:260px"><button class="btn primary"><svg class="i ico"><use href="#i-bolt"/></svg><svg class="i spin"><use href="#i-spin"/></svg>Ping</button></div>
+        <pre class="code" id="vpnPingOut" style="margin-top:12px" hidden></pre>
+      </form>
     </div>
 
     <!-- users -->
@@ -825,10 +837,10 @@ function ask({ title, body, ok = "Lanjutkan", danger = false, typed = null }) {
   return new Promise(res => d.addEventListener("close", () => res(d.returnValue === "ok"), { once: true }));
 }
 /* form dialog: html = fields; submit(form) may throw to show an error; resolves true when saved */
-function formDialog({ title, html, ok = "Simpan", large = false, submit }) {
+function formDialog({ title, html, ok = "Simpan", cancel = "Batal", large = false, submit }) {
   const d = $("#fdlg"), f = $("#fdlgF");
   d.className = large ? "lg" : "";
-  f.innerHTML = `<h3>${esc(title)}</h3>${html}<div class="err" id="fErr"></div><div class="row"><button class="btn" type="button" data-x>Batal</button><button class="btn primary" type="submit">${ic("spin", "i spin")}<span>${esc(ok)}</span></button></div>`;
+  f.innerHTML = `<h3>${esc(title)}</h3>${html}<div class="err" id="fErr"></div><div class="row"><button class="btn" type="button" data-x>${esc(cancel)}</button><button class="btn primary" type="submit">${ic("spin", "i spin")}<span>${esc(ok)}</span></button></div>`;
   wirePw(f);
   return new Promise(res => {
     let done = false;
@@ -907,10 +919,10 @@ function tick() { const d = new Date(); const s = `${d.getDate()} ${MON[d.getMon
 setInterval(tick, 1000); tick();
 
 /* ---------- navigation ---------- */
-const TITLES = { overview: "Ringkasan", devices: "Perangkat", tasks: "Antrian task", faults: "Fault", conn: "Koneksi CWMP & NBI", rules: "Preset & parameter virtual", files: "File & firmware", users: "Pengguna", audit: "Log aktivitas" };
-const LOADERS = () => ({ overview: loadStats, devices: loadDevices, tasks: loadTasks, faults: loadFaults, conn: loadConn, rules: loadRules, files: loadFiles, users: loadUsers, audit: loadAudit });
+const TITLES = { overview: "Ringkasan", devices: "Perangkat", tasks: "Antrian task", faults: "Fault", conn: "Koneksi CWMP & NBI", rules: "Preset & parameter virtual", files: "File & firmware", vpn: "VPN L2TP", users: "Pengguna", audit: "Log aktivitas" };
+const LOADERS = () => ({ overview: loadStats, devices: loadDevices, tasks: loadTasks, faults: loadFaults, conn: loadConn, rules: loadRules, files: loadFiles, vpn: loadVpn, users: loadUsers, audit: loadAudit });
 function go(v) {
-  if ((v === "users" || v === "audit") && !can("admin")) v = "overview";
+  if ((v === "users" || v === "audit" || v === "vpn") && !can("admin")) v = "overview";
   S.view = v;
   $$("[data-view]").forEach(b => b.classList.toggle("on", b.dataset.view === v));
   $$("[data-page]").forEach(p => p.hidden = p.dataset.page !== v);
@@ -1723,6 +1735,124 @@ $("#upForm").onsubmit = async e => {
   busy(b, false);
 };
 
+/* ---------- VPN L2TP (MikroTik -> ACS tunnel for Summon) ---------- */
+let vpnPoll = null;
+function vpnState(d) {
+  if (!d.helper) return ["bad", "Helper belum aktif"];
+  if (d.status === "installing") return ["info", "Memasang xl2tpd…"];
+  if (!d.applied) return ["info", "Menerapkan…"];
+  if (d.status === "error") return ["bad", "Ada error"];
+  if (d.status === "ok") return ["ok", d.xl2tpd === "active" ? "Aktif" : "xl2tpd " + (d.xl2tpd || "mati")];
+  return ["mute", "Belum dipakai"];
+}
+async function loadVpn() {
+  const d = (await api("/l2tp")).data; S.vpn = d;
+  const on = d.routers.filter(r => r.connected).length;
+  $("#crumb").textContent = `${d.routers.length} router · ${on} tersambung`;
+  $("#nVpn").textContent = d.routers.length ? `${on}/${d.routers.length}` : "";
+  const [k, label] = vpnState(d);
+  const row = (key, v, extra = "") => `<div class="kv"><span class="k">${key}</span><span class="v" title="${esc(v)}">${esc(v)}</span>${extra || "<span></span>"}</div>`;
+  const helperNote = d.helper ? "" : `<div class="note" style="margin-bottom:16px"><b>Helper L2TP belum aktif di server ini.</b> Jalankan sekali lewat SSH:<pre class="code" style="margin:8px 0">sudo billinghub-l2tp init</pre>Perintah tidak ditemukan? Perbarui ACS dulu (jalankan ulang <span class="mono">install.sh</span> dari paket terbaru). Router tetap bisa ditambahkan sekarang dan diterapkan setelah helper aktif.</div>`;
+  const errNote = d.helper && d.applied && d.status === "error" ? `<div class="note" style="margin-bottom:16px"><b>Server melaporkan error:</b> ${esc(d.message)}</div>` : "";
+  const routers = d.routers.map(r => `<div class="rule">
+      <div class="rule-h"><b>${esc(r.name)}</b>${r.connected ? '<span class="pill ok">Tersambung</span>' : '<span class="pill mute">Belum tersambung</span>'}
+        <div class="end"><button class="btn sm icon ghost" data-vedit="${esc(r.name)}" title="Ubah subnet / catatan">${ic("edit")}</button><button class="btn sm icon ghost" data-vpw="${esc(r.name)}" title="Buat password baru">${ic("key")}</button><button class="btn sm icon ghost danger" data-vdel="${esc(r.name)}" title="Hapus">${ic("trash")}</button></div></div>
+      ${r.note ? `<div class="dim">${esc(r.note)}</div>` : ""}
+      <div style="display:flex;gap:6px;flex-wrap:wrap">${r.subnets.map(n => `<span class="chip">${esc(n)}</span>`).join("")}</div>
+      <div class="faint mono" style="font-size:11.5px">${r.connected
+        ? `${esc(r.iface)} · IP tunnel ${esc(r.tunnelIp || "?")}${r.from ? ` · dari ${esc(r.from)}` : ""}${r.since ? ` · sejak ${when(r.since)}` : ""} · ↓${bytes(r.rx || 0)} ↑${bytes(r.tx || 0)}`
+        : "Tempel script di MikroTik, status berubah otomatis setelah tunnel naik."}</div>
+      <div><button class="btn sm ${r.connected ? "" : "primary"}" data-vscript="${esc(r.name)}">${ic("copy")}Script MikroTik</button></div>
+    </div>`).join("");
+  $("#vpnBody").innerHTML = `${helperNote}${errNote}
+  <div class="cgrid">
+    <div class="ccard">
+      <div class="ccard-h"><span class="ic">${ic("vpn")}</span><div><h3>Server L2TP</h3><p>MikroTik menelepon ke server ini lewat L2TP, lalu ACS bisa Summon modem di belakangnya.</p></div></div>
+      <div class="kv"><span class="k">Status</span><span class="v"><span class="pill ${k}">${esc(label)}</span></span><span></span></div>
+      ${d.message && d.helper ? row("Keterangan", d.message) : ""}
+      ${row("Alamat server", d.connectUsed || "belum terdeteksi — isi manual", `<button class="btn icon sm ghost" id="vpnConn" title="Ubah alamat (connect-to)">${ic("edit")}</button>`)}
+      ${row("IP tunnel ACS", d.serverIp)}
+      ${row("Port", "UDP 1701")}
+      ${row("Router", `${d.routers.length} terdaftar · ${on} tersambung`)}
+    </div>
+    <div class="ccard">
+      <div class="ccard-h"><span class="ic">${ic("plug")}</span><div><h3>Cara pakai</h3><p>Perlu bila ACS di VPS / jaringan lain. ACS lokal yang sudah bisa <span class="mono">ping</span> modem tidak perlu VPN.</p></div></div>
+      <ol class="steps">
+        <li><span>Buka <b class="mono">UDP 1701</b> di firewall / security group provider VPS.</span></li>
+        <li><span>Klik <b>Tambah router</b>, isi nama dan subnet IP modem (WAN TR-069 dan/atau pool PPPoE).</span></li>
+        <li><span>Klik <b>Script MikroTik</b>, salin, tempel di <b>New Terminal</b> MikroTik. Berlaku untuk <b>RouterOS v6 &amp; v7</b>.</span></li>
+        <li><span>Tunggu status <b>Tersambung</b>, lalu tes ping IP modem di bawah atau Summon dari halaman Perangkat.</span></li>
+      </ol>
+    </div>
+  </div>
+  <div class="sec"><div class="sec-h"><h4>Router MikroTik</h4><span class="label">satu akun VPN per router</span><div class="end"><button class="btn sm primary" id="vpnAdd">${ic("plus")}Tambah router</button></div></div>
+    <div class="rgrid">${routers || `<div class="faint">Belum ada router. Klik <b>Tambah router</b>.</div>`}</div></div>`;
+  clearTimeout(vpnPoll);
+  if (d.helper && (!d.applied || d.status === "installing")) vpnPoll = setTimeout(() => { if (S.view === "vpn") loadVpn().catch(() => {}); }, 2000);
+}
+function vpnScript(name, intro = "") {
+  const r = S.vpn.routers.find(x => x.name === name); if (!r) return;
+  const warn = !S.vpn.connectUsed ? `<div class="note" style="margin-bottom:10px">Alamat server belum terdeteksi. Isi dulu <b>Alamat server</b> (IP publik VPS) lalu buka script lagi.</div>` : "";
+  return formDialog({ title: `Script MikroTik · ${r.name}`, large: true, ok: "Salin script", cancel: "Tutup", html: `${intro}${warn}
+    <p>Buka MikroTik (Winbox / WebFig) → <b>New Terminal</b>, tempel <b>semua</b> baris, tekan Enter. Berlaku untuk <b>RouterOS v6 dan v7</b>, aman ditempel ulang.</p>
+    <pre class="code" style="max-height:46vh">${esc(r.script)}</pre>
+    <p class="faint" style="font-size:12px">Cek di MikroTik: <span class="mono">/interface l2tp-client print</span> → status <b>R</b> (running) dan dapat IP ${esc(S.vpn.net)}.x. Status di halaman ini berubah menjadi Tersambung.</p>`,
+    submit: async () => copy(r.script, "Script MikroTik disalin") });
+}
+$("#vpnBody").addEventListener("click", async e => {
+  const b = e.target.closest("button"); if (!b) return;
+  try {
+    if (b.id === "vpnAdd") {
+      let created = "";
+      const ok = await formDialog({ title: "Tambah router MikroTik", ok: "Buat akun VPN", html: `
+        <label class="field"><span class="label">Nama router</span><input class="input mono" name="name" required autocomplete="off" autocapitalize="off" placeholder="mis. mt-pusat (tanpa spasi)"><small>Jadi username L2TP di MikroTik</small></label>
+        <label class="field"><span class="label">Subnet IP modem</span><textarea class="input mono" name="subnets" rows="3" placeholder="10.195.0.0/23&#10;10.200.0.0/22"></textarea><small>Satu per baris / koma. Lihat IP di ConnectionRequestURL modem, lalu cocokkan dengan /ip address atau /ip pool di MikroTik.</small></label>
+        <label class="field"><span class="label">Catatan (opsional)</span><input class="input" name="note" maxlength="80" placeholder="mis. Kantor pusat"></label>`,
+        submit: async f => {
+          const r = await api("/l2tp/routers", { method: "POST", body: { name: f.name.value.trim(), subnets: f.subnets.value, note: f.note.value } });
+          S.vpn = r.data; created = f.name.value.trim();
+          if (r.data.notes && r.data.notes.length) toast("Subnet dirapikan", r.data.notes.join(" · "));
+        } });
+      if (ok) { await loadVpn(); await vpnScript(created, `<div class="note ok" style="margin-bottom:10px">Akun VPN <b class="mono">${esc(created)}</b> dibuat. Server menerapkannya otomatis dalam beberapa detik.</div>`); }
+    } else if (b.id === "vpnConn") {
+      await formDialog({ title: "Alamat server (connect-to)", html: `
+        <label class="field"><span class="label">IP publik / domain server ACS</span><input class="input mono" name="connect" value="${esc(S.vpn.connect)}" placeholder="${esc(S.vpn.publicIp || "mis. 103.10.20.30")}" autocomplete="off"><small>Kosong = otomatis (${esc(S.vpn.publicIp || "belum terdeteksi")}). Isi bila VPS di balik NAT atau IP publik berbeda.</small></label>
+        <p class="faint" style="font-size:12px">Setelah diubah, tempel ulang script di setiap MikroTik.</p>`,
+        submit: async f => { await api("/l2tp/settings", { method: "PUT", body: { connect: f.connect.value.trim() } }); toast("Alamat server disimpan"); } });
+      await loadVpn();
+    } else if (b.dataset.vscript) {
+      await vpnScript(b.dataset.vscript);
+    } else if (b.dataset.vedit) {
+      const r = S.vpn.routers.find(x => x.name === b.dataset.vedit);
+      const ok = await formDialog({ title: `Ubah ${r.name}`, html: `
+        <label class="field"><span class="label">Subnet IP modem</span><textarea class="input mono" name="subnets" rows="4">${esc(r.subnets.join("\n"))}</textarea><small>Route di server langsung diperbarui.</small></label>
+        <label class="field"><span class="label">Catatan</span><input class="input" name="note" maxlength="80" value="${esc(r.note)}"></label>`,
+        submit: async f => { const x = await api("/l2tp/routers/" + encodeURIComponent(r.name), { method: "PATCH", body: { subnets: f.subnets.value, note: f.note.value } }); if (x.data.notes && x.data.notes.length) toast("Subnet dirapikan", x.data.notes.join(" · ")); } });
+      if (ok) { await loadVpn(); await vpnScript(r.name, `<div class="note" style="margin-bottom:10px">Subnet berubah: tempel ulang script ini agar <b>address-list</b> di MikroTik ikut sama.</div>`); }
+    } else if (b.dataset.vpw) {
+      const name = b.dataset.vpw;
+      if (!await ask({ title: `Password baru untuk ${esc(name)}?`, body: "Password L2TP lama tidak berlaku lagi. Setelah ini tempel ulang script di MikroTik tersebut.", ok: "Buat password baru" })) return;
+      await api("/l2tp/routers/" + encodeURIComponent(name), { method: "PATCH", body: { newPassword: true } });
+      await loadVpn(); await vpnScript(name, `<div class="note" style="margin-bottom:10px">Password baru dibuat. Tempel ulang script ini di MikroTik.</div>`);
+    } else if (b.dataset.vdel) {
+      const name = b.dataset.vdel;
+      if (!await ask({ title: `Hapus router ${esc(name)}?`, body: "Akun VPN dihapus dan tunnel yang sedang tersambung diputus. Summon ke modem di belakang router ini tidak lagi lewat VPN.", ok: "Hapus", danger: true })) return;
+      await api("/l2tp/routers/" + encodeURIComponent(name), { method: "DELETE" });
+      toast("Router dihapus", name); await loadVpn();
+      await formDialog({ title: `Bersihkan MikroTik ${name}`, large: true, ok: "Salin script", cancel: "Tutup", html: `
+        <p>Opsional: tempel di <b>New Terminal</b> MikroTik tersebut untuk menghapus interface dan rule BillingHub (RouterOS v6 &amp; v7).</p>
+        <pre class="code">${esc(S.vpn.removeScript)}</pre>`, submit: async () => copy(S.vpn.removeScript, "Script hapus disalin") });
+    }
+  } catch (err) { toast("Gagal", err.message, "err"); loadVpn().catch(() => {}); }
+});
+$("#vpnPing").onsubmit = async e => {
+  e.preventDefault(); const f = e.target, b = $("button", f), out = $("#vpnPingOut");
+  busy(b, true);
+  try { const r = (await api("/l2tp/ping", { method: "POST", body: { host: f.host.value.trim() } })).data; out.hidden = false; out.textContent = (r.ok ? "✓ Modem membalas — Summon bisa jalan\n\n" : "✗ Tidak ada balasan — cek tunnel, subnet, atau firewall MikroTik\n\n") + r.output; }
+  catch (err) { out.hidden = false; out.textContent = err.message; }
+  busy(b, false);
+};
+
 /* ---------- users ---------- */
 async function loadUsers() {
   const { data } = await api("/users"); S.users = data;
@@ -1758,7 +1888,7 @@ $("#userRows").addEventListener("click", async e => {
 });
 
 /* ---------- audit ---------- */
-const ACT = { "login": "Masuk", "login.gagal": "Login gagal", "task": "Task perangkat", "summon": "Summon", "tag.tambah": "Tambah tag", "tag.hapus": "Hapus tag", "perangkat.hapus": "Hapus perangkat", "user.tambah": "Tambah pengguna", "user.ubah": "Ubah pengguna", "user.hapus": "Hapus pengguna", "pengaturan.ubah": "Ubah pengaturan", "password.ganti": "Ganti password", "file.upload": "Unggah file", "file.hapus": "Hapus file", "preset.simpan": "Simpan preset", "preset.hapus": "Hapus preset", "vparam.simpan": "Simpan parameter virtual", "vparam.hapus": "Hapus parameter virtual" };
+const ACT = { "login": "Masuk", "login.gagal": "Login gagal", "task": "Task perangkat", "summon": "Summon", "tag.tambah": "Tambah tag", "tag.hapus": "Hapus tag", "perangkat.hapus": "Hapus perangkat", "user.tambah": "Tambah pengguna", "user.ubah": "Ubah pengguna", "user.hapus": "Hapus pengguna", "pengaturan.ubah": "Ubah pengaturan", "password.ganti": "Ganti password", "file.upload": "Unggah file", "file.hapus": "Hapus file", "preset.simpan": "Simpan preset", "preset.hapus": "Hapus preset", "vparam.simpan": "Simpan parameter virtual", "vparam.hapus": "Hapus parameter virtual", "l2tp.tambah": "Tambah router VPN", "l2tp.ubah": "Ubah router VPN", "l2tp.hapus": "Hapus router VPN", "l2tp.pengaturan": "Ubah pengaturan VPN" };
 async function loadAudit() {
   const { data } = await api("/audit"); S.audit = data; drawAudit();
 }
@@ -1780,7 +1910,7 @@ document.addEventListener("keydown", e => {
   if (e.key === "Escape" && !$("#dlg").open && !$("#fdlg").open) { if (typing) document.activeElement.blur(); else { closeDrawer(); $("#app").classList.remove("menu"); } return; }
   if (typing || e.ctrlKey || e.metaKey || e.altKey || $("#app").hidden) return;
   if (e.key === "/") { e.preventDefault(); if (S.view !== "devices") go("devices"); $("#q").focus(); return; }
-  if (gPending) { gPending = false; const v = { o: "overview", d: "devices", t: "tasks", f: "faults", k: "conn", p: "rules", u: "users", l: "audit" }[e.key]; if (v) go(v); return; }
+  if (gPending) { gPending = false; const v = { o: "overview", d: "devices", t: "tasks", f: "faults", k: "conn", p: "rules", v: "vpn", u: "users", l: "audit" }[e.key]; if (v) go(v); return; }
   if (e.key === "g") { gPending = true; setTimeout(() => gPending = false, 900); }
 });
 
@@ -1804,6 +1934,7 @@ async function boot() {
     loadStats().catch(() => {});
     if (S.view === "devices" && !document.activeElement.closest(".drawer")) loadDevices(true).catch(() => {});
     if (S.view === "tasks") loadTasks().catch(() => {});
+    if (S.view === "vpn") loadVpn().catch(() => {});
   }, 15000);
 }
 fetch("/api/session", { credentials: "same-origin" }).then(r => r.json()).then(j => { $$("[data-ver]").forEach(e => e.textContent = "v" + j.version); j.auth ? boot() : showLogin(); }).catch(showLogin);

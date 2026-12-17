@@ -57,6 +57,12 @@ pub struct Config {
     pub fault_keep_days: i64,
     /// Parameter names per GetParameterValues RPC during discovery.
     pub gpv_chunk: usize,
+
+    /// VPN L2TP menu: router list written here (routers.conf), applied by the root helper
+    /// `billinghub-l2tp` (systemd path unit). Empty = "<directory of db_path>/l2tp".
+    pub l2tp_dir: String,
+    /// Status written by the helper (server, peers/<name>).
+    pub l2tp_run_dir: String,
 }
 
 impl Default for Config {
@@ -103,6 +109,8 @@ impl Default for Config {
             task_history_keep: 5000,
             fault_keep_days: 7,
             gpv_chunk: 200,
+            l2tp_dir: String::new(),
+            l2tp_run_dir: "/run/billinghub-l2tp".into(),
         }
     }
 }
@@ -143,11 +151,22 @@ impl Config {
         s("BH_ACS_URL", &mut self.acs_url);
         s("BH_CR_USERNAME", &mut self.cr_username);
         s("BH_CR_PASSWORD", &mut self.cr_password);
+        s("BH_L2TP_DIR", &mut self.l2tp_dir);
+        s("BH_L2TP_RUN_DIR", &mut self.l2tp_run_dir);
         if let Ok(v) = std::env::var("BH_PERIODIC_INFORM_INTERVAL") {
             if let Ok(n) = v.parse() {
                 self.periodic_inform_interval = n;
             }
         }
+    }
+
+    /// Directory of the VPN L2TP router list.
+    pub fn l2tp_dir(&self) -> std::path::PathBuf {
+        if !self.l2tp_dir.is_empty() {
+            return self.l2tp_dir.clone().into();
+        }
+        let db = std::path::Path::new(&self.db_path);
+        db.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new(".")).join("l2tp")
     }
 
     pub fn summary_prefixes(&self, root: &str) -> Vec<String> {

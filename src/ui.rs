@@ -50,6 +50,11 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/vparams/{name}", put(crate::rules::ui_put_vparam).delete(crate::rules::ui_delete_vparam))
         .route("/presets", get(crate::rules::ui_list_presets))
         .route("/presets/{name}", put(crate::rules::ui_put_preset).delete(crate::rules::ui_delete_preset))
+        .route("/l2tp", get(crate::l2tp::ui_get))
+        .route("/l2tp/settings", put(crate::l2tp::ui_settings))
+        .route("/l2tp/routers", post(crate::l2tp::ui_create))
+        .route("/l2tp/routers/{name}", patch(crate::l2tp::ui_update).delete(crate::l2tp::ui_delete))
+        .route("/l2tp/ping", post(crate::l2tp::ui_ping))
         .route("/logout", post(logout))
         .layer(DefaultBodyLimit::max(512 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(app.clone(), require_login));
@@ -76,7 +81,7 @@ pub fn need(me: &UiSession, role: &str) -> Result<(), Response> {
     }
 }
 
-fn body_json(body: &Bytes) -> Result<Value, Response> {
+pub(crate) fn body_json(body: &Bytes) -> Result<Value, Response> {
     serde_json::from_slice(body).map_err(|e| err(StatusCode::BAD_REQUEST, format!("JSON tidak valid: {e}")))
 }
 

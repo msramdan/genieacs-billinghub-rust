@@ -363,7 +363,7 @@ async fn delete_vparam(State(app): State<Arc<App>>, Path(name): Path<String>) ->
 }
 
 /// GenieACS-compatible /ping/{host}: runs the system ping (3 probes).
-async fn ping(Path(host): Path<String>) -> Response {
+pub(crate) async fn ping(Path(host): Path<String>) -> Response {
     let valid = !host.is_empty() && host.len() <= 253 && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':')) && !host.starts_with('-');
     if !valid {
         return err(StatusCode::BAD_REQUEST, "invalid host");

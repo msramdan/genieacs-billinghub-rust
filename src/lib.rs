@@ -15,6 +15,7 @@ pub mod cr;
 pub mod cwmp;
 pub mod db;
 pub mod fs;
+pub mod l2tp;
 pub mod nbi;
 pub mod query;
 pub mod rules;

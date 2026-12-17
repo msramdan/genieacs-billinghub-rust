@@ -16,7 +16,7 @@ sudah memakai GenieACS bisa langsung diarahkan ke sini.
 
 **2. Setelah terpasang**, ikuti [docs/setelah-install.md](docs/setelah-install.md): login, menyambungkan ONT dan billing, MikroTik, dan troubleshooting.
 
-**3. ACS di VPS dan Summon sering `timeout`?** Sambungkan MikroTik lewat L2TP: [docs/l2tp-summon.md](docs/l2tp-summon.md).
+**3. ACS di VPS dan Summon sering `timeout`?** Pakai menu **VPN L2TP** di dashboard: tambah router, salin script ke MikroTik (RouterOS v6 & v7). Panduan: [docs/l2tp-summon.md](docs/l2tp-summon.md).
 
 > 💡 **Sudah biasa pakai Linux?** Untuk Ubuntu/Debian/Armbian, intinya cuma satu perintah ini
 > (sama dengan langkah 3 di panduan Ubuntu & STB):

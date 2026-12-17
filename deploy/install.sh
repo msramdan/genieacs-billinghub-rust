@@ -24,7 +24,7 @@ install -d -m 755 /etc/billinghub-acs
 systemctl stop billinghub-acs 2>/dev/null || true
 install -m 755 "$BIN_SRC" /usr/local/bin/billinghub-acs
 [ -f "$HERE/cpe-sim" ] && install -m 755 "$HERE/cpe-sim" /usr/local/bin/billinghub-cpe-sim
-# opsional: L2TP untuk Summon lewat MikroTik (docs/l2tp-summon.md) — tidak dijalankan otomatis
+# L2TP untuk Summon lewat MikroTik (menu VPN L2TP di dashboard, docs/l2tp-summon.md)
 [ -f "$HERE/setup-l2tp.sh" ] && install -m 755 "$HERE/setup-l2tp.sh" /usr/local/sbin/billinghub-l2tp
 
 if [ ! -f /etc/billinghub-acs/config.toml ]; then
@@ -48,6 +48,10 @@ systemctl daemon-reload
 systemctl enable --now billinghub-acs
 sleep 1
 systemctl --no-pager --lines=5 status billinghub-acs || true
+# helper menu VPN L2TP: hanya memantau daftar router; xl2tpd baru dipasang saat router pertama ditambahkan
+if [ -x /usr/local/sbin/billinghub-l2tp ]; then
+  /usr/local/sbin/billinghub-l2tp init >/dev/null 2>&1 || echo "catatan: helper VPN L2TP gagal diaktifkan (jalankan: sudo billinghub-l2tp init)"
+fi
 H="$(hostname -I 2>/dev/null | awk '{print $1}')"
 echo
 echo "UI   : http://${H:-<server>}:3000   (login: lihat /root/billinghub-acs-admin.txt)"

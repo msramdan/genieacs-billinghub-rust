@@ -35,3 +35,8 @@ task_wait_ms = 3000
 task_history_keep = 5000
 fault_keep_days = 7
 gpv_chunk = 200
+
+# Menu VPN L2TP (Summon lewat MikroTik). Daftar router ditulis ke l2tp_dir/routers.conf
+# dan diterapkan helper root `billinghub-l2tp` (systemd). Kosong = <folder db_path>/l2tp
+l2tp_dir     = ""
+l2tp_run_dir = "/run/billinghub-l2tp"
