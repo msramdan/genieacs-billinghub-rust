@@ -6,6 +6,8 @@ sehingga tombol **Summon** dan perintah langsung (ganti WiFi, reboot, dll.) samp
 Semuanya dikelola dari dashboard ACS, menu **VPN L2TP**:
 **Tambah router → salin script → tempel di Terminal MikroTik.** Script berlaku untuk **RouterOS v6 dan v7**.
 
+![Menu VPN L2TP di dashboard ACS](assets/l2tp-1-halaman.webp)
+
 ⬅ [Kembali ke Setelah instalasi](setelah-install.md)
 
 1. [Perlu atau tidak?](#1-perlu-atau-tidak)
@@ -110,6 +112,8 @@ MikroTik menyambung ke server ACS lewat **UDP port 1701**. Cukup sekali per serv
    | Subnet IP modem | `10.195.0.0/23` dan `10.200.0.0/22` | Satu per baris, atau dipisah koma |
    | Catatan | `Kantor pusat` | Opsional |
 
+   ![Dialog Tambah router](assets/l2tp-2-tambah.webp)
+
 4. Klik **Buat akun VPN**. Password dibuat acak otomatis.
    Jendela **Script MikroTik** langsung muncul. Langkah berikutnya memakai script ini.
 
@@ -127,6 +131,8 @@ MikroTik menyambung ke server ACS lewat **UDP port 1701**. Cukup sekali per serv
    Script bisa dibuka lagi kapan saja lewat tombol **Script MikroTik** di kartu router.
 2. Buka **Winbox / WebFig** → menu **New Terminal**.
 3. Tempel (klik kanan → **Paste**), lalu tekan **Enter**.
+
+![Dialog Script MikroTik](assets/l2tp-3-script.webp)
 
 Script yang **sama** berlaku untuk **RouterOS v6 dan v7** (sudah diuji di 6.49 dan 7.16). Contoh:
 

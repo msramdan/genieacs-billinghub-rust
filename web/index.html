@@ -1795,7 +1795,7 @@ function vpnScript(name, intro = "") {
   const warn = !S.vpn.connectUsed ? `<div class="note" style="margin-bottom:10px">Alamat server belum terdeteksi. Isi dulu <b>Alamat server</b> (IP publik VPS) lalu buka script lagi.</div>` : "";
   return formDialog({ title: `Script MikroTik · ${r.name}`, large: true, ok: "Salin script", cancel: "Tutup", html: `${intro}${warn}
     <p>Buka MikroTik (Winbox / WebFig) → <b>New Terminal</b>, tempel <b>semua</b> baris, tekan Enter. Berlaku untuk <b>RouterOS v6 dan v7</b>, aman ditempel ulang.</p>
-    <pre class="code" style="max-height:46vh">${esc(r.script)}</pre>
+    <pre class="code" style="max-height:46vh;white-space:pre-wrap;word-break:break-all">${esc(r.script)}</pre>
     <p class="faint" style="font-size:12px">Cek di MikroTik: <span class="mono">/interface l2tp-client print</span> → status <b>R</b> (running) dan dapat IP ${esc(S.vpn.net)}.x. Status di halaman ini berubah menjadi Tersambung.</p>`,
     submit: async () => copy(r.script, "Script MikroTik disalin") });
 }
@@ -1841,7 +1841,7 @@ $("#vpnBody").addEventListener("click", async e => {
       toast("Router dihapus", name); await loadVpn();
       await formDialog({ title: `Bersihkan MikroTik ${name}`, large: true, ok: "Salin script", cancel: "Tutup", html: `
         <p>Opsional: tempel di <b>New Terminal</b> MikroTik tersebut untuk menghapus interface dan rule BillingHub (RouterOS v6 &amp; v7).</p>
-        <pre class="code">${esc(S.vpn.removeScript)}</pre>`, submit: async () => copy(S.vpn.removeScript, "Script hapus disalin") });
+        <pre class="code" style="white-space:pre-wrap;word-break:break-all">${esc(S.vpn.removeScript)}</pre>`, submit: async () => copy(S.vpn.removeScript, "Script hapus disalin") });
     }
   } catch (err) { toast("Gagal", err.message, "err"); loadVpn().catch(() => {}); }
 });
