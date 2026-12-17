@@ -30,6 +30,8 @@ pub struct SimCpe {
     pub cr_pass: String,
     pub pending_boot: bool,
     pub msg: u64,
+    /// Names listed by GetParameterNames but refused by GetParameterValues (9005), like some GM220-S ONTs.
+    pub unreadable: std::collections::BTreeSet<String>,
 }
 
 impl SimCpe {
@@ -52,6 +54,7 @@ impl SimCpe {
             cr_pass: "factory-secret".into(),
             pending_boot: false,
             msg: 0,
+            unreadable: Default::default(),
         };
         let s = |c: &mut SimCpe, p: &str, v: &str, t: &str, w: bool| {
             c.params.insert(format!("{ROOT}{p}"), (v.to_string(), format!("xsd:{t}"), w));
@@ -229,7 +232,7 @@ impl SimCpe {
                             return Self::fault(&id, 9005, "Invalid parameter name");
                         }
                         names.extend(found);
-                    } else if self.params.contains_key(&n) {
+                    } else if self.params.contains_key(&n) && !self.unreadable.contains(&n) {
                         names.push(n);
                     } else {
                         return Self::fault(&id, 9005, "Invalid parameter name");

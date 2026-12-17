@@ -540,3 +540,31 @@ async fn summary_refresh_drops_vanished_params() {
     let keys: Vec<&String> = vp["VirtualParameters"].as_object().expect("virtual parameters").keys().collect();
     assert_eq!(keys, vec!["RXPower"], "only the projected virtual parameter: {vp}");
 }
+
+#[tokio::test]
+async fn discovery_skips_names_the_cpe_cannot_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = start(cfg(&dir)).await.unwrap();
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cr = format!("http://{}/cr", l.local_addr().unwrap());
+    let acs = format!("http://{}/", s.cwmp);
+    let mut sim = SimCpe::new(2, "SIM", &cr, &acs);
+    let bad = "InternetGatewayDevice.DeviceInfo.HardwareVersion";
+    sim.unreadable.insert(bad.to_string());
+    let cpe = Arc::new(Mutex::new(sim));
+    tokio::spawn(run_device(cpe.clone(), l, reqwest::Client::new(), acs, Duration::from_secs(3600), Arc::new(SimStats::default())));
+
+    let id = "D0608C-F670L-SIM000002";
+    let q = enc(&json!({"_id": id}));
+    wait_for("discovery", 10, || async {
+        let v = nbi_get(&s, &format!("/devices/?query={q}&projection=InternetGatewayDevice.LANDevice.1.Hosts")).await;
+        v[0]["InternetGatewayDevice"]["LANDevice"]["1"]["Hosts"]["Host"]["3"]["HostName"]["_value"] == json!("iPhone")
+    })
+    .await;
+    let v = &nbi_get(&s, &format!("/devices/?query={q}&projection=InternetGatewayDevice.DeviceInfo")).await[0];
+    let di = &v["InternetGatewayDevice"]["DeviceInfo"];
+    assert_eq!(di["SoftwareVersion"]["_value"], json!("V9.0.10P1N12"), "rest of the rejected chunk read: {di}");
+    assert!(di.get("HardwareVersion").is_none(), "unreadable name dropped: {di}");
+    let faults = nbi_get(&s, "/faults").await;
+    assert!(faults.as_array().unwrap().is_empty(), "no fault recorded: {faults}");
+}
