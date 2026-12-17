@@ -208,10 +208,11 @@ fn start_session(
         loaded: HashSet::new(),
     };
 
-    // 1. provisioning (connection-request credentials, inform interval, ACS URL)
-    let ph = app.settings().provision_hash();
-    if !ph.is_empty() && (is_new || bootstrap || dev.provisioned != ph) {
-        let vals = app.settings().provision_values(root);
+    // 1. provisioning (ACS credentials, connection-request credentials, inform interval, ACS URL): on first
+    //    contact, bootstrap, when the values change and once a day (GenieACS `inform` provision, {value: daily})
+    let pkey = provision_key(app, now);
+    if !pkey.is_empty() && (is_new || bootstrap || dev.provisioned != pkey) {
+        let vals = app.settings().provision_values(root, inf.manufacturer.eq_ignore_ascii_case("MikroTik"));
         if !vals.is_empty() {
             s.queue.push_back(Step::new(Rpc::Spv(vals), Purpose::Provision));
         }
@@ -231,6 +232,13 @@ fn start_session(
             s.queue.push_back(Step::new(Rpc::Gpv(chunk.to_vec()), Purpose::Summary));
         }
         app.db.set_last_summary(&id, now);
+        app.refresh_marks.lock().entry(id.clone()).or_default().0 = now;
+    } else {
+        // 5. fast-changing values (RX power, uptime, WAN IP, WiFi clients, hosts), and new / gone hosts
+        live_refresh(app, &mut s, root, now);
+    }
+    if is_new || bootstrap {
+        app.refresh_marks.lock().insert(id.clone(), (now, now));
     }
     tracing::info!(device = %id, ip = %ip, events = ?inf.events, new = is_new, queued = s.queue.len(), "inform");
 
@@ -238,6 +246,118 @@ fn start_session(
     app.sessions.lock().insert(sid.clone(), s);
     let xml = soap::envelope(&ns, msg_id.as_deref().unwrap_or("1"), &soap::inform_response());
     xml_resp(xml, Some(&sid))
+}
+
+/// Provisioning fingerprint plus the day number: devices are re-provisioned when the values change and daily.
+fn provision_key(app: &App, now: i64) -> String {
+    let ph = app.settings().provision_hash();
+    if ph.is_empty() {
+        return ph;
+    }
+    format!("{ph}|{}", now / 86_400_000)
+}
+
+/// Leaves re-read by the live refresh, relative to the data-model root (VP read paths are added).
+const LIVE_IGD: &[&str] = &[
+    "DeviceInfo.UpTime",
+    "WANDevice.*.WANConnectionDevice.*.WANPPPConnection.*.ExternalIPAddress",
+    "WANDevice.*.WANConnectionDevice.*.WANPPPConnection.*.ConnectionStatus",
+    "WANDevice.*.WANConnectionDevice.*.WANPPPConnection.*.Uptime",
+    "WANDevice.*.WANConnectionDevice.*.WANIPConnection.*.ExternalIPAddress",
+    "WANDevice.*.WANConnectionDevice.*.WANIPConnection.*.ConnectionStatus",
+    "LANDevice.1.WLANConfiguration.*.TotalAssociations",
+    "LANDevice.1.WLANConfiguration.*.AssociatedDevice.*.AssociatedDeviceIPAddress",
+    "LANDevice.1.WLANConfiguration.*.AssociatedDevice.*.AssociatedDeviceMACAddress",
+    "LANDevice.1.Hosts.HostNumberOfEntries",
+    "LANDevice.1.Hosts.Host.*.HostName",
+    "LANDevice.1.Hosts.Host.*.IPAddress",
+    "LANDevice.1.Hosts.Host.*.MACAddress",
+    "LANDevice.1.Hosts.Host.*.InterfaceType",
+    "LANDevice.1.Hosts.Host.*.Active",
+];
+const LIVE_TR181: &[&str] = &[
+    "DeviceInfo.UpTime",
+    "PPP.Interface.*.Status",
+    "PPP.Interface.*.IPCP.LocalIPAddress",
+    "IP.Interface.*.IPv4Address.*.IPAddress",
+    "WiFi.AccessPoint.*.AssociatedDeviceNumberOfEntries",
+    "Hosts.HostNumberOfEntries",
+    "Hosts.Host.*.HostName",
+    "Hosts.Host.*.IPAddress",
+    "Hosts.Host.*.PhysAddress",
+    "Hosts.Host.*.Active",
+];
+/// Virtual parameters whose sources are re-read by the live refresh (GenieACS default provision: every inform).
+const LIVE_VPARAMS: &[&str] = &["RXPower", "gettemp", "pppoeIP", "IPTR069", "getdeviceuptime", "getpppuptime", "activedevices"];
+
+fn live_refresh(app: &App, s: &mut Session, root: &str, now: i64) {
+    let (live_due, hosts_due) = {
+        let marks = app.refresh_marks.lock();
+        let (l, h) = marks.get(&s.device_id).copied().unwrap_or((0, 0));
+        (
+            app.cfg.live_refresh_secs > 0 && now - l >= app.cfg.live_refresh_secs * 1000,
+            app.cfg.hosts_refresh_secs > 0 && now - h >= app.cfg.hosts_refresh_secs * 1000,
+        )
+    };
+    if !live_due && !hosts_due {
+        return;
+    }
+    let igd = root != "Device.";
+    // new / gone instances first (GetParameterNames syncs the subtree; its values are read right after)
+    let mut discovered: Vec<String> = Vec::new();
+    if hosts_due {
+        let hosts = format!("{root}{}", if igd { "LANDevice.1.Hosts." } else { "Hosts." });
+        let mut subtrees = vec![hosts];
+        if igd {
+            let rows = app.db.get_params_matching(
+                &s.device_id,
+                &[format!("{root}LANDevice.1.WLANConfiguration.*.TotalAssociations"), format!("{root}LANDevice.1.WLANConfiguration.*.AssociatedDevice.*.AssociatedDeviceMACAddress")],
+            );
+            let mut slots: Vec<String> = rows
+                .iter()
+                .filter(|r| !r.path.ends_with(".TotalAssociations") || r.value.as_deref().and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(0) > 0)
+                .filter_map(|r| r.path.split('.').nth(4).map(|n| format!("{root}LANDevice.1.WLANConfiguration.{n}.AssociatedDevice.")))
+                .collect();
+            slots.sort();
+            slots.dedup();
+            subtrees.extend(slots);
+        }
+        for p in subtrees {
+            // only subtrees the CPE has (an unknown path would fault)
+            if app.db.get_param(&s.device_id, &p).is_some() {
+                discovered.push(p.clone());
+                s.queue.push_back(Step::new(Rpc::Gpn { path: p, next_level: false }, Purpose::Summary));
+            }
+        }
+    }
+    if live_due {
+        let mut pats: Vec<String> = (if igd { LIVE_IGD } else { LIVE_TR181 }).iter().map(|p| format!("{root}{p}")).collect();
+        for (name, def) in crate::rules::vparams(app) {
+            if LIVE_VPARAMS.contains(&name.as_str()) {
+                pats.extend(def.read.iter().filter(|p| p.starts_with(root)).cloned());
+            }
+        }
+        pats.sort();
+        pats.dedup();
+        let leaves: Vec<String> = app
+            .db
+            .get_params_matching(&s.device_id, &pats)
+            .into_iter()
+            .map(|r| r.path)
+            .filter(|p| !discovered.iter().any(|d| p.starts_with(d.as_str())))
+            .collect();
+        for chunk in leaves.chunks(app.cfg.gpv_chunk.max(1)) {
+            s.queue.push_back(Step::new(Rpc::Gpv(chunk.to_vec()), Purpose::Summary));
+        }
+    }
+    let mut marks = app.refresh_marks.lock();
+    let m = marks.entry(s.device_id.clone()).or_default();
+    if live_due {
+        m.0 = now;
+    }
+    if hosts_due {
+        m.1 = now;
+    }
 }
 
 fn continue_session(app: &Arc<App>, sid: &str, env: Envelope) -> Response {
@@ -340,7 +460,7 @@ fn on_response(app: &Arc<App>, s: &mut Session, msg: CpeMsg) {
         (CpeMsg::SpvResponse(_), Rpc::Spv(vals)) => {
             app.db.upsert_values(&s.device_id, vals, now);
             if step.purpose == Purpose::Provision {
-                app.db.set_provisioned(&s.device_id, &app.settings().provision_hash());
+                app.db.set_provisioned(&s.device_id, &provision_key(app, now));
             }
         }
         (CpeMsg::AddObjectResponse { instance }, Rpc::Add(obj)) => {
@@ -386,6 +506,27 @@ fn on_fault(app: &Arc<App>, s: &mut Session, code: &str, message: &str, detail: 
     // for the CPE makes it reject the whole GetParameterValues. Split the chunk instead of recording a fault and
     // losing the other values; a single name the CPE reports as invalid is dropped from the cache so it is not
     // asked for again.
+    // Provisioning rejected as a whole (one name the CPE does not have or will not set, e.g. 9005 / 9007 /
+    // 9008): set the values one by one so the others still apply; a value rejected alone is only logged.
+    if let Some(st) = step.as_ref().filter(|x| x.purpose == Purpose::Provision && x.task_id.is_none()) {
+        if let Rpc::Spv(vals) = &st.rpc {
+            if vals.len() > 1 {
+                for v in vals.iter().rev() {
+                    s.queue.push_front(Step::new(Rpc::Spv(vec![v.clone()]), Purpose::Provision));
+                }
+                tracing::debug!(device = %s.device_id, code, n = vals.len(), "provisioning rejected, setting values one by one");
+                return;
+            }
+            tracing::info!(device = %s.device_id, param = ?vals.first().map(|v| &v.0), code, message, "provisioning value not accepted by CPE");
+            app.db.set_provisioned(&s.device_id, &provision_key(app, now_ms()));
+            return;
+        }
+    }
+    // Background GetParameterNames of a host / WiFi-client subtree the CPE refuses: nothing to record.
+    if let Some(Rpc::Gpn { path, .. }) = step.as_ref().filter(|x| x.purpose == Purpose::Summary && x.task_id.is_none()).map(|x| &x.rpc) {
+        tracing::debug!(device = %s.device_id, path = %path, code, "subtree discovery rejected");
+        return;
+    }
     if let Some(st) = step
         .as_ref()
         .filter(|x| matches!(x.purpose, Purpose::Summary | Purpose::Discovery) && x.task_id.is_none())
@@ -417,12 +558,17 @@ fn on_fault(app: &Arc<App>, s: &mut Session, code: &str, message: &str, detail: 
         Some(Purpose::Preset) => "preset",
         None => "session",
     };
-    tracing::warn!(device = %s.device_id, channel, code, message, "CPE fault");
-    app.db.insert_fault(&s.device_id, channel, code, message, detail);
+    // a task fault gets the GenieACS channel name "task_<id>" so `DELETE /faults/<device>:task_<id>` finds it
+    let channel = match step.as_ref().and_then(|x| x.task_id) {
+        Some(t) if channel == "task" => format!("task_{t}"),
+        _ => channel.to_string(),
+    };
+    tracing::warn!(device = %s.device_id, channel = %channel, code, message, "CPE fault");
+    app.db.insert_fault(&s.device_id, &channel, code, message, detail);
     if let Some(st) = step {
         if st.purpose == Purpose::Provision {
-            // don't retry a rejected provisioning on every inform; next bootstrap retries
-            app.db.set_provisioned(&s.device_id, &app.settings().provision_hash());
+            // don't retry a rejected provisioning on every inform; retried tomorrow / on bootstrap
+            app.db.set_provisioned(&s.device_id, &provision_key(app, now_ms()));
         }
         if let Some(t) = st.task_id {
             app.db.set_task_status(t, "fault", Some(&json!({"code": code, "message": message, "detail": detail})));

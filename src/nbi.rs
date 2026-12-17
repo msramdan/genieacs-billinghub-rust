@@ -72,7 +72,33 @@ fn err(code: StatusCode, msg: impl Into<String>) -> Response {
 }
 
 /// Shared device search used by NBI and UI.
-pub fn search_devices(app: &App, q: &Value, projection: Option<&[String]>, sort: Option<&Value>, skip: usize, limit: Option<usize>) -> (usize, Vec<Value>) {
+/// `sort` keys in the order they were written ({"_lastInform": -1, "_id": 1} sorts by _lastInform first);
+/// a plain JSON map would reorder them alphabetically.
+pub fn parse_sort(raw: &str) -> Option<Vec<(String, Value)>> {
+    struct Ordered(Vec<(String, Value)>);
+    impl<'de> serde::Deserialize<'de> for Ordered {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> serde::de::Visitor<'de> for V {
+                type Value = Ordered;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a JSON object")
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(self, mut m: A) -> Result<Ordered, A::Error> {
+                    let mut out = Vec::new();
+                    while let Some((k, v)) = m.next_entry::<String, Value>()? {
+                        out.push((k, v));
+                    }
+                    Ok(Ordered(out))
+                }
+            }
+            d.deserialize_map(V)
+        }
+    }
+    serde_json::from_str::<Ordered>(raw).ok().map(|o| o.0)
+}
+
+pub fn search_devices(app: &App, q: &Value, projection: Option<&[String]>, sort: Option<&[(String, Value)]>, skip: usize, limit: Option<usize>) -> (usize, Vec<Value>) {
     let mut paths = Vec::new();
     query::referenced_paths(q, &mut paths);
     let mut pmap = app.db.params_for_paths(&paths);
@@ -87,20 +113,26 @@ pub fn search_devices(app: &App, q: &Value, projection: Option<&[String]>, sort:
         Some(names) if names.is_empty() => vec![],
         Some(names) => crate::rules::vparams(app).into_iter().filter(|(n, _)| names.contains(n)).collect(),
     };
-    let mut devs: Vec<_> = app.db.list_devices().into_iter().filter(|d| query::eval(q, d, &pmap)).collect();
-    if let Some(Value::Object(s)) = sort {
-        if let Some((k, dir)) = s.iter().next() {
-            let desc = dir.as_i64().unwrap_or(1) < 0;
-            match k.as_str() {
-                "_lastInform" => devs.sort_by_key(|d| d.last_inform),
-                "_registered" => devs.sort_by_key(|d| d.registered),
-                "_lastBoot" => devs.sort_by_key(|d| d.last_boot),
-                "_deviceId._SerialNumber" => devs.sort_by(|a, b| a.serial.cmp(&b.serial)),
-                _ => devs.sort_by(|a, b| a.id.cmp(&b.id)),
+    // {"_id": "..."} (how billing opens one device): no need to load every device
+    let by_id = q.as_object().filter(|o| o.len() == 1).and_then(|o| o.get("_id")).and_then(|v| v.as_str());
+    let candidates = match by_id {
+        Some(id) => app.db.get_device(id).into_iter().collect(),
+        None => app.db.list_devices(),
+    };
+    let mut devs: Vec<_> = candidates.into_iter().filter(|d| query::eval(q, d, &pmap)).collect();
+    if let Some(s) = sort {
+        if !s.is_empty() {
+            // parameter / virtual parameter sort keys need their values (meta keys come from the device row)
+            let extra: Vec<String> = s.iter().map(|(k, _)| k).filter(|k| !k.starts_with('_')).cloned().collect();
+            let mut smap = crate::query::ParamMap::new();
+            if !extra.is_empty() {
+                smap = app.db.params_for_paths(&extra);
+                let vps: Vec<String> = extra.iter().filter_map(|p| p.strip_prefix(crate::rules::VP_ROOT)).map(|p| p.split('.').next().unwrap_or(p).to_string()).collect();
+                if !vps.is_empty() {
+                    smap.extend(crate::rules::vp_rows(app, &vps, None));
+                }
             }
-            if desc {
-                devs.reverse();
-            }
+            devs.sort_by(|a, b| crate::query::sort_cmp(s, a, b, &smap));
         }
     }
     let total = devs.len();
@@ -111,7 +143,7 @@ pub fn search_devices(app: &App, q: &Value, projection: Option<&[String]>, sort:
                 Some(p) => app.db.get_params_under(&d.id, p),
                 None => app.db.get_params(&d.id),
             };
-            params.extend(crate::rules::vp_rows_for(app, &vp_defs, &d.id));
+            params.extend(crate::rules::vp_rows_for(app, &vp_defs, &d));
             query::device_doc(&d, &params, projection)
         })
         .collect();
@@ -130,12 +162,12 @@ async fn list_devices(State(app): State<Arc<App>>, RawQuery(raw): RawQuery) -> R
     let projection: Option<Vec<String>> = qget(&q, "projection")
         .filter(|s| !s.is_empty())
         .map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect());
-    let sort: Option<Value> = qget(&q, "sort").and_then(|s| serde_json::from_str(s).ok());
+    let sort: Option<Vec<(String, Value)>> = qget(&q, "sort").and_then(parse_sort);
     let skip = qget(&q, "skip").and_then(|s| s.parse().ok()).unwrap_or(0);
     let limit = qget(&q, "limit").and_then(|s| s.parse().ok());
     let app2 = app.clone();
     let (total, docs) = tokio::task::spawn_blocking(move || {
-        search_devices(&app2, &query, projection.as_deref(), sort.as_ref(), skip, limit)
+        search_devices(&app2, &query, projection.as_deref(), sort.as_deref(), skip, limit)
     })
     .await
     .unwrap_or((0, vec![]));
@@ -218,8 +250,9 @@ async fn list_faults(State(app): State<Arc<App>>, RawQuery(raw): RawQuery) -> Re
         .list_faults(device.as_deref(), 1000)
         .into_iter()
         .map(|f| {
-            json!({"_id": f.id.to_string(), "device": f.device_id, "channel": f.channel, "code": f.code,
-                   "message": f.message, "detail": f.detail, "timestamp": crate::util::iso(f.ts)})
+            // GenieACS fault id: "<device>:<channel>" (billing deletes "<device>:task_<task id>")
+            json!({"_id": format!("{}:{}", f.device_id, f.channel), "device": f.device_id, "channel": f.channel, "code": f.code,
+                   "message": f.message, "detail": f.detail, "retries": 0, "timestamp": crate::util::iso(f.ts)})
         })
         .collect();
     Json(list).into_response()
@@ -352,12 +385,23 @@ async fn delete_preset(State(app): State<Arc<App>>, Path(name): Path<String>) ->
 async fn list_vparams(State(app): State<Arc<App>>) -> Response {
     let out: Vec<Value> = crate::rules::vparams(&app)
         .into_iter()
-        .map(|(n, d)| json!({"_id": n, "description": d.description, "read": d.read, "write": d.write, "ignore": d.ignore}))
+        .map(|(n, d)| {
+            let mut v = serde_json::to_value(&d).unwrap_or_default();
+            v["_id"] = json!(n);
+            v
+        })
         .collect();
     Json(out).into_response()
 }
 
 async fn put_vparam(State(app): State<Arc<App>>, Path(name): Path<String>, body: Bytes) -> Response {
+    // A GenieACS JavaScript body (billing's `genieacs:setup-search` pushes SSID, pppoeUsername, pppoeIP,
+    // WlanPassword as scripts): the declarative definition of that name already does what the script did,
+    // so keep it and answer like GenieACS instead of failing the caller.
+    if serde_json::from_slice::<Value>(&body).is_err() && crate::rules::vparams(&app).iter().any(|(n, _)| *n == name) {
+        tracing::info!(vparam = %name, "script body ignored, built-in definition kept");
+        return StatusCode::OK.into_response();
+    }
     match crate::rules::put_vparam(&app, &name, &body) {
         Ok(()) => StatusCode::OK.into_response(),
         Err(e) => err(StatusCode::BAD_REQUEST, e),

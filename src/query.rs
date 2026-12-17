@@ -52,6 +52,7 @@ fn field(dev: &DeviceRow, params: &ParamMap, key: &str) -> Field {
         "_lastBoot" => meta_date(dev.last_boot),
         "_lastBootstrap" => meta_date(dev.last_bootstrap),
         "_tags" => Field::Tags(dev.tags.clone()),
+        "_ip" => if dev.ip.is_empty() { Field::Missing } else { Field::Str(dev.ip.clone()) },
         "_deviceId._SerialNumber" => Field::Str(dev.serial.clone()),
         "_deviceId._OUI" => Field::Str(dev.oui.clone()),
         "_deviceId._ProductClass" => Field::Str(dev.product_class.clone()),
@@ -122,14 +123,37 @@ fn eq(f: &Field, q: &Value) -> bool {
 }
 
 fn regex_match(f: &Field, pattern: &str, opts: &str) -> bool {
-    let s = match f {
-        Field::Str(s) => s.clone(),
-        Field::Num(n) => n.to_string(),
-        Field::Tags(t) => t.join(","),
-        _ => return false,
-    };
     let pat = if opts.contains('i') { format!("(?i){pattern}") } else { pattern.to_string() };
-    regex::Regex::new(&pat).map(|r| r.is_match(&s)).unwrap_or(false)
+    let Ok(re) = regex::Regex::new(&pat) else { return false };
+    match f {
+        Field::Str(s) => re.is_match(s),
+        Field::Num(n) => re.is_match(&n.to_string()),
+        // MongoDB matches an array when any element matches
+        Field::Tags(t) => t.iter().any(|x| re.is_match(x)),
+        _ => false,
+    }
+}
+
+/// Order of two devices for a NBI `sort` ({"_lastInform": -1, "_id": 1}, ...): keys in order, missing first.
+pub fn sort_cmp(sort: &[(String, Value)], a: &DeviceRow, b: &DeviceRow, params: &ParamMap) -> Ordering {
+    for (k, dir) in sort {
+        let (fa, fb) = (field(a, params, k), field(b, params, k));
+        let o = match (&fa, &fb) {
+            (Field::Missing, Field::Missing) => Ordering::Equal,
+            (Field::Missing, _) => Ordering::Less,
+            (_, Field::Missing) => Ordering::Greater,
+            (Field::Num(x), Field::Num(y)) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
+            (Field::Date(x), Field::Date(y)) => x.cmp(y),
+            (Field::Str(x), Field::Str(y)) => x.cmp(y),
+            (Field::Tags(x), Field::Tags(y)) => x.cmp(y),
+            _ => Ordering::Equal,
+        };
+        let o = if dir.as_i64().unwrap_or(1) < 0 { o.reverse() } else { o };
+        if o != Ordering::Equal {
+            return o;
+        }
+    }
+    Ordering::Equal
 }
 
 fn eval_ops(f: &Field, ops: &Map<String, Value>) -> bool {
@@ -217,6 +241,9 @@ pub fn device_doc(dev: &DeviceRow, params: &[ParamRow], projection: Option<&[Str
     }
     if !dev.tags.is_empty() && want_meta("_tags") {
         doc.insert("_tags".into(), json!(dev.tags));
+    }
+    if !dev.ip.is_empty() && want_meta("_ip") {
+        doc.insert("_ip".into(), json!(dev.ip));
     }
     for p in params {
         if let Some(proj) = projection {

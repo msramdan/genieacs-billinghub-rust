@@ -55,9 +55,13 @@ Kalah di: list banyak perangkat via NBI (GenieACS ±2,5× lebih cepat) dan ukura
   SetParameterValues, AddObject, DeleteObject, Reboot, FactoryReset, Download, TransferComplete, GetRPCMethods,
   SOAP Fault (termasuk detail SetParameterValuesFault). Mendukung data model IGD (TR-098) maupun TR-181 (`Device.`).
 - **Discovery otomatis**: saat pertama kali kontak atau BOOTSTRAP, seluruh parameter dibaca (GPN + GPV bertahap).
-  Subtree ringkasan (DeviceInfo, ManagementServer, WAN, WLAN, Hosts) di-refresh berkala.
-- **Provisioning**: kredensial Connection Request, PeriodicInformInterval, dan paksa `ManagementServer.URL`
-  (untuk migrasi domain) dikirim otomatis saat bootstrap atau saat nilainya diganti di config.
+  Subtree ringkasan (DeviceInfo, ManagementServer, WAN, WLAN, Hosts) di-refresh tiap jam; nilai yang cepat berubah
+  (redaman, suhu, uptime, IP PPPoE, jumlah klien WiFi, host LAN) tiap ±3 menit (`live_refresh_secs`), dan host / klien
+  WiFi baru atau yang hilang dicari tiap 15 menit (`hosts_refresh_secs`), seperti provision `default` GenieACS BillingHub.
+- **Provisioning** (setara provision `inform` GenieACS BillingHub): `ManagementServer.Username/Password` (kredensial
+  CWMP), kredensial Connection Request, PeriodicInformInterval, dan paksa `ManagementServer.URL` (migrasi domain)
+  dikirim saat bootstrap, saat nilainya diganti, dan dicek ulang tiap hari. Nilai yang ditolak ONT dikirim satu per satu
+  sehingga yang lain tetap terpasang. MikroTik tidak diberi kredensial Connection Request.
 - **Connection Request (summon)** dengan HTTP Digest (qop=auth) dan Basic.
 - **NBI kompatibel GenieACS**:
   - `GET /devices?query=&projection=&sort=&skip=&limit=`, dengan header `total`
@@ -66,10 +70,14 @@ Kalah di: list banyak perangkat via NBI (GenieACS ±2,5× lebih cepat) dan ukura
   - `GET/DELETE /tasks`, `POST /tasks/{id}/retry`, `GET/DELETE /faults`
   - `GET/PUT/DELETE /files`
   - Query ala Mongo: `$eq $ne $gt $gte $lt $lte $in $nin $regex $options $exists $not $and $or $nor`,
-    berlaku untuk parameter, `_tags`, `_lastInform`, `_deviceId.*`.
-- **Virtual parameter & preset** (deklaratif, tanpa JavaScript): nama VP sama dengan GenieACS BillingHub
-  (`pppoeUsername`, `pppoePassword`, `getSSID`, `WlanPassword`, `activedevices`, `IPTR069`, `RXPower`, `superAdmin`, …),
-  bisa dipakai di query/projection/setParameterValues NBI. Preset format GenieACS (`value`) bisa di-PUT langsung.
+    berlaku untuk parameter, `VirtualParameters.*`, `_tags` (per elemen), `_ip`, `_lastInform`, `_deviceId.*`;
+    `sort` beberapa kunci sesuai urutan (mis. `{"_lastInform":-1,"_id":1}`), id fault `<device>:task_<id>`.
+- **Virtual parameter & preset** (deklaratif, tanpa JavaScript): nama, urutan path, dan hasil VP sama dengan script
+  GenieACS BillingHub (`pppoeUsername`, `pppoeUsername2`, `pppoePassword`, `pppoeIP`, `pppoeMac`, `IPTR069`, `getSSID`, `SSID`, `WlanPassword`, `activedevices`, `MacAddress`, `displayMac`, `PonMac`, `RXPower`, `gettemp`, `getponmode`, `getdeviceuptime`, `getpppuptime`, `getSerialNumber`, `superAdmin`, `superPassword`, `userAdmin`, `userPassword`),
+  termasuk lewati WAN bridge, slot WiFi utama, konversi redaman/suhu/serial, dan nilai default (`N/A`, `Ethernet`).
+  Bisa dipakai di query/projection/setParameterValues NBI. Preset format GenieACS (`value`) bisa di-PUT langsung;
+  `PUT /virtual_parameters/<nama>` berisi script JavaScript (perintah `genieacs:setup-search` billing) diterima tanpa
+  menimpa definisi bawaan.
 - **Tambah WAN satu task**: `addObject` + `then` (WANConnectionDevice → WANPPPConnection/WANIPConnection → nilai).
 - **Multi-pengguna**: peran admin / operator / viewer, password argon2, log aktivitas (audit), pengaturan koneksi bisa diubah dari UI tanpa restart.
 - **Dashboard** (desktop & mobile, mode terang/gelap):

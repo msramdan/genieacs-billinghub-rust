@@ -79,6 +79,8 @@ const SCHEMA: &str = r#"
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
 PRAGMA busy_timeout=5000;
+PRAGMA cache_size=-16000;
+PRAGMA temp_store=MEMORY;
 CREATE TABLE IF NOT EXISTS devices(
   id TEXT PRIMARY KEY,
   oui TEXT NOT NULL DEFAULT '',
@@ -271,6 +273,10 @@ impl Db {
     pub fn open(path: &str) -> anyhow::Result<Self> {
         let conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA)?;
+        // Reads through the OS page cache instead of a read() per page; 64-bit only (address space).
+        if cfg!(target_pointer_width = "64") {
+            let _ = conn.execute_batch("PRAGMA mmap_size=268435456;");
+        }
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -358,7 +364,9 @@ impl Db {
             let mut st = tx
                 .prepare_cached(
                     "INSERT INTO params(device_id,path,value,type,object,ts) VALUES(?1,?2,?3,?4,0,?5)
-                     ON CONFLICT(device_id,path) DO UPDATE SET value=excluded.value, type=excluded.type, object=0, ts=excluded.ts",
+                     ON CONFLICT(device_id,path) DO UPDATE SET value=excluded.value, type=excluded.type, object=0, ts=excluded.ts
+                     WHERE params.value IS NOT excluded.value OR params.type IS NOT excluded.type OR params.object=1
+                        OR excluded.ts - params.ts > 600000",
                 )
                 .unwrap();
             for (p, v, t) in vals {
@@ -458,6 +466,65 @@ impl Db {
                     .filter_map(Result::ok)
                     .filter(|r| r.path == p || r.path.starts_with(&child)),
             );
+        }
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        out.dedup_by(|a, b| a.path == b.path);
+        out
+    }
+
+    /// Leaf rows whose path matches one of the patterns (`*` = one segment). One range scan per literal
+    /// prefix; rows outside the patterns are skipped before they are copied out of SQLite.
+    pub fn get_params_matching(&self, id: &str, pats: &[String]) -> Vec<ParamRow> {
+        // One pass over the device's rows (sequential in the primary key). A row is kept when its path is one
+        // of the exact names, or matches a wildcard pattern with the same last segment; nothing else is copied.
+        let exact: std::collections::HashSet<&str> = pats.iter().filter(|p| !p.contains('*')).map(|p| p.as_str()).collect();
+        let mut by_leaf: HashMap<&str, Vec<&str>> = HashMap::new();
+        for p in pats.iter().filter(|p| p.contains('*')) {
+            by_leaf.entry(p.rsplit('.').next().unwrap_or("")).or_default().push(p.as_str());
+        }
+        // few subtrees (e.g. only pppoeUsername asked): range scans of those; many: one pass over the device
+        let mut pre: Vec<&str> = pats
+            .iter()
+            .map(|p| match p.find(".*") {
+                Some(i) => &p[..i],
+                None => p.as_str(),
+            })
+            .collect();
+        pre.sort_unstable();
+        pre.dedup();
+        let under = |p: &str, q: &str| p == q || (p.starts_with(q) && p.as_bytes().get(q.len()) == Some(&b'.'));
+        let mut cover: Vec<&str> = Vec::new();
+        for p in pre {
+            if !cover.iter().any(|q| under(p, q)) {
+                cover.push(p);
+                if cover.len() > 4 {
+                    break;
+                }
+            }
+        }
+        let scans: Vec<&str> = if cover.len() <= 4 && cover.iter().all(|p| !p.is_empty() && !p.starts_with('*')) { cover } else { vec![""] };
+        let c = self.conn.lock();
+        let mut all = c.prepare_cached("SELECT path,value,type,writable,object,ts FROM params WHERE device_id=?1 AND object=0").unwrap();
+        let mut range = c
+            .prepare_cached("SELECT path,value,type,writable,object,ts FROM params WHERE device_id=?1 AND path>=?2 AND path<?2||'/' AND object=0")
+            .unwrap();
+        let mut out: Vec<ParamRow> = Vec::new();
+        for scan in &scans {
+        let mut rows = if scan.is_empty() { all.query(params![id]).unwrap() } else { range.query(params![id, *scan]).unwrap() };
+        while let Ok(Some(r)) = rows.next() {
+            let keep = match r.get_ref(0).ok().and_then(|v| v.as_str().ok()) {
+                Some(path) => {
+                    exact.contains(path)
+                        || by_leaf.get(path.rsplit('.').next().unwrap_or("")).map(|g| g.iter().any(|p| crate::rules::pat_match(p, path))).unwrap_or(false)
+                }
+                None => false,
+            };
+            if keep {
+                if let Ok(row) = row_param(r) {
+                    out.push(row);
+                }
+            }
+        }
         }
         out.sort_by(|a, b| a.path.cmp(&b.path));
         out.dedup_by(|a, b| a.path == b.path);

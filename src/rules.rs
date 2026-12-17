@@ -25,11 +25,12 @@ use std::sync::Arc;
 
 pub const VP_ROOT: &str = "VirtualParameters.";
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct VDef {
     pub description: String,
-    /// Candidate paths in priority order; the first non-empty value is returned.
+    /// Candidate paths in priority order; the first non-empty value is returned. `DeviceID.SerialNumber`,
+    /// `DeviceID.OUI`, `DeviceID.ProductClass` and `DeviceID.Manufacturer` read the device identity.
     pub read: Vec<String>,
     /// Paths written on set. Every existing matching parameter is set.
     pub write: Vec<String>,
@@ -37,13 +38,42 @@ pub struct VDef {
     pub ignore: Vec<String>,
     /// Value conversion, like the GenieACS scripts of the same name did: "" (as read), "dbm" (raw optical
     /// power in 0.1 uW -> dBm), "temp" (raw transceiver reading -> deg C), "duration" (seconds -> "1d 02:03:04"),
-    /// "ponmode" (WANAccessType -> GPON/EPON/Ethernet), "serial" (hex vendor id -> text), "sum" (total of
-    /// every value matched by the first read path that matches anything).
+    /// "ponmode" (WANAccessType -> GPON/EPON/Ethernet), "serial" (hex vendor id -> text), "urlhost" (host of a
+    /// URL value, other values as read), "sum" (total of the first read path that matches anything),
+    /// "wlanSsid" / "wlanClients" (SSID / client count of the primary WiFi slot: slot 1 unless disabled, else
+    /// the enabled slot with most clients), "wlanSsidList" (enabled SSIDs joined with ", ").
     #[serde(skip_serializing_if = "String::is_empty")]
     pub format: String,
+    /// `ignore` applies only to read candidates from this index on (0 = all).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub ignore_from: usize,
+    /// Skip a candidate whose sibling `ConnectionType` is bridged (PPPoE_Bridged / IP_Bridged / bridge).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub skip_bridged: bool,
+    /// Value when no candidate gives one (GenieACS scripts return "", "N/A", "Ethernet" or 0).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default: Option<Value>,
+    /// Device-specific rules tried first: the first case whose `when` matches replaces `read` (or gives `value`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cases: Vec<VCase>,
 }
 
-pub const FORMATS: &[&str] = &["", "dbm", "temp", "duration", "ponmode", "serial", "sum"];
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct VCase {
+    /// path -> expected value (case-insensitive), e.g. {"DeviceID.Manufacturer": "ZIONCOM"}
+    pub when: std::collections::BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub read: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+pub const FORMATS: &[&str] = &["", "dbm", "temp", "duration", "ponmode", "serial", "urlhost", "sum", "wlanSsid", "wlanClients", "wlanSsidList"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -99,49 +129,182 @@ fn sort_key(path: &str) -> Vec<(u64, String)> {
     path.split('.').map(|s| (s.parse::<u64>().unwrap_or(u64::MAX), s.to_string())).collect()
 }
 
-/// (value, type) for a definition given a device's parameter rows.
+type Row<'a> = (&'a str, Option<&'a str>, &'a str, i64);
+
+/// One device's parameter rows sorted by path, for virtual parameter evaluation: exact names by binary search,
+/// patterns over the range of their literal prefix only (not a scan of every row).
+pub struct Rows<'a> {
+    v: Vec<Row<'a>>,
+}
+
+impl<'a> Rows<'a> {
+    pub fn new(it: impl Iterator<Item = Row<'a>>) -> Self {
+        let mut v: Vec<Row<'a>> = it.collect();
+        v.sort_by(|a, b| a.0.cmp(b.0));
+        v.dedup_by(|a, b| a.0 == b.0);
+        Rows { v }
+    }
+
+    pub fn from_params(params: impl Iterator<Item = &'a ParamRow>) -> Self {
+        Self::new(params.filter(|p| !p.object).map(|p| (p.path.as_str(), p.value.as_deref(), p.typ.as_str(), p.ts)))
+    }
+
+    fn get(&self, path: &str) -> Option<&'a str> {
+        self.v.binary_search_by(|r| r.0.cmp(path)).ok().and_then(|i| self.v[i].1)
+    }
+
+    fn matching<'s>(&'s self, pat: &'s str) -> impl Iterator<Item = Row<'a>> + 's {
+        let lit = match pat.find('*') {
+            Some(i) => &pat[..i],
+            None => pat,
+        };
+        let start = self.v.partition_point(|r| r.0 < lit);
+        self.v[start..].iter().take_while(move |r| r.0.starts_with(lit)).filter(move |r| pat_match(pat, r.0)).copied()
+    }
+
+    fn any(&self, f: impl Fn(&Row<'a>) -> bool) -> bool {
+        self.v.iter().any(f)
+    }
+}
+
+/// (value, type, timestamp) for a definition given a device's parameter rows (plus `DeviceID.*` rows).
 pub fn vp_value<'a, I>(def: &VDef, rows: I) -> Option<(String, String, i64)>
 where
-    I: Iterator<Item = (&'a str, Option<&'a str>, &'a str, i64)> + Clone,
+    I: Iterator<Item = Row<'a>>,
 {
-    if def.format == "sum" {
-        let mut seen = std::collections::HashSet::new();
-        for pat in &def.read {
-            let (mut total, mut any, mut ts) = (0f64, false, 0i64);
-            for (p, v, _, t) in rows.clone().filter(|(p, _, _, _)| pat_match(pat, p)) {
-                if let Some(n) = v.and_then(|v| v.trim().parse::<f64>().ok()) {
-                    if seen.insert(p) {
-                        total += n;
-                        any = true;
-                        ts = ts.max(t);
-                    }
-                }
+    vp_eval(def, &Rows::new(rows))
+}
+
+pub fn vp_eval(def: &VDef, rows: &Rows) -> Option<(String, String, i64)> {
+    vp_lookup(def, rows).or_else(|| {
+        def.default.as_ref().map(|d| match d {
+            Value::Number(n) => (n.to_string(), "xsd:int".to_string(), 0),
+            Value::Bool(b) => (b.to_string(), "xsd:boolean".to_string(), 0),
+            Value::String(s) => (s.clone(), "xsd:string".to_string(), 0),
+            other => (other.to_string(), "xsd:string".to_string(), 0),
+        })
+    })
+}
+
+fn bridged(rows: &Rows, path: &str) -> bool {
+    let Some((parent, _)) = path.rsplit_once('.') else { return false };
+    matches!(rows.get(&format!("{parent}.ConnectionType")), Some(ct) if ct == "PPPoE_Bridged" || ct == "IP_Bridged" || ct.eq_ignore_ascii_case("bridge"))
+}
+
+fn vp_lookup(def: &VDef, rows: &Rows) -> Option<(String, String, i64)> {
+    let mut read = &def.read;
+    for c in &def.cases {
+        let hit = !c.when.is_empty() && c.when.iter().all(|(p, want)| rows.get(p).map(|v| v.eq_ignore_ascii_case(want)).unwrap_or(false));
+        if hit {
+            if let Some(v) = &c.value {
+                return Some((v.clone(), "xsd:string".into(), 0));
             }
-            if any {
-                return Some((fmt_num(total), "xsd:int".into(), ts));
-            }
+            read = &c.read;
+            break;
         }
-        return None;
     }
-    for pat in &def.read {
-        let mut hits: Vec<_> = rows.clone().filter(|(p, _, _, _)| pat_match(pat, p)).collect();
-        hits.sort_by_key(|(p, ..)| sort_key(p));
-        for (_, v, t, ts) in hits {
-            if let Some(v) = v {
-                if !v.is_empty() && !def.ignore.iter().any(|i| i == v) {
-                    if def.format.is_empty() {
-                        return Some((v.to_string(), t.to_string(), ts));
-                    }
-                    if let Some(c) = convert(&def.format, v) {
-                        return Some((c, "xsd:string".into(), ts));
+    match def.format.as_str() {
+        "sum" => {
+            let mut seen = std::collections::HashSet::new();
+            for pat in read {
+                let (mut total, mut any, mut ts) = (0f64, false, 0i64);
+                for (p, v, _, t) in rows.matching(pat) {
+                    if let Some(n) = v.and_then(|v| v.trim().parse::<f64>().ok()) {
+                        if seen.insert(p) {
+                            total += n;
+                            any = true;
+                            ts = ts.max(t);
+                        }
                     }
                 }
+                if any {
+                    return Some((fmt_num(total), "xsd:int".into(), ts));
+                }
+            }
+            return None;
+        }
+        "wlanSsid" | "wlanClients" | "wlanSsidList" => return wlan(&def.format, rows),
+        _ => {}
+    }
+    for (i, pat) in read.iter().enumerate() {
+        let mut hits: Vec<_> = rows.matching(pat).collect();
+        hits.sort_by_key(|(p, ..)| sort_key(p));
+        for (p, v, t, ts) in hits {
+            let Some(v) = v else { continue };
+            let v = v.trim();
+            if v.is_empty() || (i >= def.ignore_from && def.ignore.iter().any(|x| x.eq_ignore_ascii_case(v))) {
+                continue;
+            }
+            if def.skip_bridged && bridged(rows, p) {
+                continue;
+            }
+            if def.format.is_empty() {
+                return Some((v.to_string(), t.to_string(), ts));
+            }
+            let conv = if def.format == "serial" {
+                let epon = rows.any(|(p, v, ..)| p.ends_with(".WANCommonInterfaceConfig.WANAccessType") && v.map(|v| v.to_uppercase().contains("EPON")).unwrap_or(false));
+                if epon { Some(v.to_string()) } else { convert("serial", v) }
+            } else {
+                convert(&def.format, v)
+            };
+            if let Some(c) = conv {
+                return Some((c, "xsd:string".into(), ts));
             }
         }
     }
     None
 }
 
+/// GenieACS getSSID / activedevices logic over InternetGatewayDevice.LANDevice.1.WLANConfiguration.{1..8}.
+fn wlan(mode: &str, rows: &Rows) -> Option<(String, String, i64)> {
+    const L: &str = "InternetGatewayDevice.LANDevice.1.WLANConfiguration.";
+    let get = |slot: u32, leaf: &str| rows.get(&format!("{L}{slot}.{leaf}")).map(|v| v.trim().to_string());
+    let ssid = |slot: u32| get(slot, "SSID").filter(|s| !s.is_empty());
+    let enable = |slot: u32| get(slot, "Enable").map(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let assoc = |slot: u32| get(slot, "TotalAssociations").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+    let any_igd = (1..=8).any(|i| ssid(i).is_some() || get(i, "TotalAssociations").is_some());
+    if mode == "wlanSsidList" {
+        let mut list: Vec<String> = (1..=8).filter(|&i| enable(i) == Some(true)).filter_map(ssid).collect();
+        for i in 1..=8 {
+            let en = rows.get(&format!("Device.WiFi.SSID.{i}.Enable")).map(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            if en == Some(true) {
+                if let Some(s) = rows.get(&format!("Device.WiFi.SSID.{i}.SSID")).filter(|s| !s.is_empty()) {
+                    list.push(s.to_string());
+                }
+            }
+        }
+        return if list.is_empty() { None } else { Some((list.join(", "), "xsd:string".into(), 0)) };
+    }
+    if !any_igd {
+        // TR-181 (e.g. MikroTik): first SSID / its client count
+        let p = if mode == "wlanSsid" { "Device.WiFi.SSID.1.SSID" } else { "Device.WiFi.AccessPoint.1.AssociatedDeviceNumberOfEntries" };
+        return rows.get(p).filter(|v| !v.is_empty()).map(|v| (v.to_string(), if mode == "wlanSsid" { "xsd:string" } else { "xsd:int" }.into(), 0));
+    }
+    let s1 = ssid(1);
+    let slot = if s1.is_some() && enable(1) != Some(false) {
+        1
+    } else {
+        let (mut best, mut best_assoc) = (0u32, -1f64);
+        for i in 1..=8 {
+            if ssid(i).is_none() || enable(i) == Some(false) {
+                continue;
+            }
+            if assoc(i) > best_assoc {
+                best_assoc = assoc(i);
+                best = i;
+            }
+        }
+        best
+    };
+    if mode == "wlanClients" {
+        let n = if slot == 0 { assoc(1) } else { assoc(slot) };
+        return Some((fmt_num(n), "xsd:int".into(), 0));
+    }
+    let name = if slot > 0 { ssid(slot) } else { None }.or(s1).or_else(|| (1..=8).find_map(ssid));
+    name.map(|s| (s, "xsd:string".into(), 0))
+}
+
+/// Number printed like JavaScript does (shortest form, no trailing zeros).
 fn fmt_num(n: f64) -> String {
     if n.fract() == 0.0 && n.abs() < 1e15 {
         format!("{}", n as i64)
@@ -162,20 +325,21 @@ fn lead_num(v: &str) -> Option<f64> {
 pub fn convert(format: &str, v: &str) -> Option<String> {
     match format {
         "dbm" => {
-            let mut n = lead_num(v)?;
-            if n == 0.0 {
-                return None;
-            }
+            let n = lead_num(v)?;
             if n > 0.0 {
-                // EPON/CMCC/CT-COM/ZTE report 0.1 uW: dBm = 30 + 10*log10(n * 1e-7)
-                n = ((30.0 + 10.0 * (n * 1e-7).log10()) * 100.0).ceil() / 100.0;
+                // EPON/CMCC/CT-COM/ZTE report 0.1 uW: dBm = 30 + 10*log10(n * 1e-7), rounded up to 0.01
+                Some(fmt_num(((30.0 + 10.0 * (n * 1e-7).log10()) * 100.0).ceil() / 100.0))
+            } else if n < 0.0 {
+                // already dBm: passed through as the device reports it ("-21.30"), unit text dropped
+                Some(if v.trim().parse::<f64>().is_ok() { v.trim().to_string() } else { fmt_num((n * 100.0).round() / 100.0) })
+            } else {
+                None
             }
-            (-50.0..=10.0).contains(&n).then(|| format!("{:.2}", n))
         }
         "temp" => {
             let n = lead_num(v)?;
             if n < 150.0 {
-                return Some(fmt_num(n));
+                return Some(v.trim().to_string());
             }
             // linear fit of raw transceiver readings to deg C used by the GenieACS `gettemp` script
             const X: [f64; 6] = [11509.0, 11876.0, 10866.0, 10592.0, 11142.0, 11968.0];
@@ -201,13 +365,31 @@ pub fn convert(format: &str, v: &str) -> Option<String> {
             Some(if u.contains("EPON") { "EPON" } else if u.contains("PON") { "GPON" } else { "Ethernet" }.to_string())
         }
         "serial" => {
+            // GenieACS getSerialNumber: a hex serial (not 40ee15...) gets its first 4 bytes decoded as text
             let s = v.trim();
-            let hex = s.len() >= 16 && s.chars().all(|c| c.is_ascii_hexdigit());
-            if hex && !s.to_ascii_lowercase().contains("40ee15") {
-                let vendor: Option<String> = (0..4).map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok().map(char::from)).collect();
-                if let Some(vendor) = vendor.filter(|x| x.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())) {
-                    return Some(format!("{vendor}{}", &s[8..]));
-                }
+            if s.is_empty() || !s.chars().all(|c| c.is_ascii_hexdigit()) || s.contains("40ee15") {
+                return Some(s.to_string());
+            }
+            let head = &s[..s.len().min(8)];
+            let text: String = head
+                .as_bytes()
+                .chunks(2)
+                .filter_map(|c| std::str::from_utf8(c).ok().and_then(|h| u8::from_str_radix(h, 16).ok()))
+                .map(char::from)
+                .collect();
+            // a vendor id is 4 letters/digits ("HWTC", "ZTEG"); anything else would decode to garbage, keep it
+            if text.chars().count() != 4 || !text.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) {
+                return Some(s.to_string());
+            }
+            Some(format!("{text}{}", &s[head.len()..]))
+        }
+        "urlhost" => {
+            let s = v.trim();
+            let lower = s.to_ascii_lowercase();
+            if let Some(rest) = lower.strip_prefix("http://").or_else(|| lower.strip_prefix("https://")) {
+                let start = s.len() - rest.len();
+                let host: String = s[start..].chars().take_while(|c| *c != ':' && *c != '/').collect();
+                return (!host.is_empty() && host != "0.0.0.0" && host != "127.0.0.1").then_some(host);
             }
             Some(s.to_string())
         }
@@ -240,14 +422,14 @@ pub fn vp_rows(app: &App, names: &[String], device: Option<&str>) -> HashMap<(St
     if defs.is_empty() {
         return HashMap::new();
     }
-    let ids: Vec<String> = match device {
-        Some(d) => vec![d.to_string()],
-        None => app.db.list_devices().into_iter().map(|d| d.id).collect(),
+    let devs: Vec<DeviceRow> = match device {
+        Some(d) => app.db.get_device(d).into_iter().collect(),
+        None => app.db.list_devices(),
     };
     let mut out = HashMap::new();
-    for id in ids {
-        for row in vp_rows_for(app, &defs, &id) {
-            out.insert((id.clone(), row.path.clone()), row);
+    for dev in devs {
+        for row in vp_rows_for(app, &defs, &dev) {
+            out.insert((dev.id.clone(), row.path.clone()), row);
         }
     }
     out
@@ -275,20 +457,44 @@ pub fn projected_vparams(projection: Option<&[String]>) -> Option<Vec<String>> {
 
 /// Literal subtrees that hold every path the definitions read (the part of each pattern before its first `*`).
 /// `None` when a pattern starts with `*` and the whole device has to be read.
-fn read_prefixes(defs: &[(String, VDef)]) -> Option<Vec<String>> {
-    let mut pre: Vec<String> = Vec::new();
+/// Every concrete pattern the definitions may look at: read paths, case paths, bridged siblings, the
+/// WANAccessType a serial conversion checks. `None` when a pattern starts with a wildcard.
+fn read_patterns(defs: &[(String, VDef)]) -> Option<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
     for (_, d) in defs {
-        for pat in &d.read {
-            let lit: Vec<&str> = pat.split('.').take_while(|s| *s != "*").collect();
-            if lit.is_empty() || lit[0].is_empty() {
+        let mut pats: Vec<&String> = d.read.iter().collect();
+        for c in &d.cases {
+            pats.extend(c.read.iter());
+            pats.extend(c.when.keys());
+        }
+        for pat in pats {
+            if pat.starts_with("DeviceID.") {
+                continue;
+            }
+            if pat.is_empty() || pat.starts_with('*') {
                 return None;
             }
-            pre.push(lit.join("."));
+            out.push(pat.clone());
+            if d.skip_bridged {
+                if let Some((parent, _)) = pat.rsplit_once('.') {
+                    out.push(format!("{parent}.ConnectionType"));
+                }
+            }
+        }
+        if d.format == "serial" {
+            out.push("InternetGatewayDevice.WANDevice.*.WANCommonInterfaceConfig.WANAccessType".into());
         }
     }
+    out.sort();
+    out.dedup();
+    Some(out)
+}
+
+#[cfg(test)]
+fn read_prefixes(defs: &[(String, VDef)]) -> Option<Vec<String>> {
+    let mut pre: Vec<String> = read_patterns(defs)?.iter().map(|p| p.split('.').take_while(|s| *s != "*").collect::<Vec<_>>().join(".")).collect();
     pre.sort();
     pre.dedup();
-    // drop subtrees already covered by a shorter one
     let mut out: Vec<String> = Vec::new();
     for p in pre {
         if !out.iter().any(|q| p == *q || p.starts_with(&format!("{q}."))) {
@@ -298,20 +504,29 @@ fn read_prefixes(defs: &[(String, VDef)]) -> Option<Vec<String>> {
     Some(out)
 }
 
+/// `DeviceID.*` rows the definitions may read (GenieACS exposes them to scripts).
+pub fn device_id_rows(dev: &DeviceRow) -> Vec<ParamRow> {
+    [("SerialNumber", &dev.serial), ("OUI", &dev.oui), ("ProductClass", &dev.product_class), ("Manufacturer", &dev.manufacturer)]
+        .into_iter()
+        .map(|(k, v)| ParamRow { path: format!("DeviceID.{k}"), value: Some(v.clone()), typ: "xsd:string".into(), writable: Some(false), object: false, ts: 0 })
+        .collect()
+}
+
 /// Virtual parameter rows of one device. Reads only the subtrees the definitions point at, through the
 /// (device_id, path) primary key, and matches the patterns here instead of with SQL LIKE over every row.
-pub fn vp_rows_for(app: &App, defs: &[(String, VDef)], device: &str) -> Vec<ParamRow> {
+pub fn vp_rows_for(app: &App, defs: &[(String, VDef)], dev: &DeviceRow) -> Vec<ParamRow> {
     if defs.is_empty() {
         return vec![];
     }
-    let rows = match read_prefixes(defs) {
-        Some(p) => app.db.get_params_under(device, &p),
-        None => app.db.get_params(device),
+    let mut rows = match read_patterns(defs) {
+        Some(p) => app.db.get_params_matching(&dev.id, &p),
+        None => app.db.get_params(&dev.id),
     };
+    rows.extend(device_id_rows(dev));
     let mut out = Vec::new();
+    let idx = Rows::from_params(rows.iter());
     for (name, def) in defs {
-        let it = rows.iter().filter(|r| !r.object).map(|r| (r.path.as_str(), r.value.as_deref(), r.typ.as_str(), 0i64));
-        if let Some((v, t, _)) = vp_value(def, it) {
+        if let Some((v, t, _)) = vp_eval(def, &idx) {
             out.push(ParamRow {
                 path: format!("{VP_ROOT}{name}"),
                 value: Some(v),
@@ -326,12 +541,13 @@ pub fn vp_rows_for(app: &App, defs: &[(String, VDef)], device: &str) -> Vec<Para
 }
 
 /// Virtual parameter values of one device for the UI.
-pub fn device_vparams(app: &App, _dev: &DeviceRow, params: &[ParamRow]) -> Vec<Value> {
+pub fn device_vparams(app: &App, dev: &DeviceRow, params: &[ParamRow]) -> Vec<Value> {
+    let ids = device_id_rows(dev);
+    let idx = Rows::from_params(params.iter().chain(ids.iter()));
     vparams(app)
         .into_iter()
         .map(|(name, def)| {
-            let it = params.iter().filter(|p| !p.object).map(|p| (p.path.as_str(), p.value.as_deref(), p.typ.as_str(), p.ts));
-            let v = vp_value(&def, it);
+            let v = vp_eval(&def, &idx);
             json!({"name": name, "description": def.description, "value": v.as_ref().map(|x| &x.0), "writable": !def.write.is_empty()})
         })
         .collect()
@@ -346,6 +562,10 @@ pub fn expand_set(app: &App, device_id: &str, name: &str, value: &str, typ: &str
     let def = vdef(app, name).ok_or_else(|| anyhow::anyhow!("virtual parameter `{name}` tidak ada"))?;
     if def.write.is_empty() {
         anyhow::bail!("virtual parameter `{name}` hanya-baca");
+    }
+    let value = if def.ignore.iter().any(|i| i == "blank") { value.trim() } else { value };
+    if def.ignore.iter().any(|i| i == "blank") && (value.is_empty() || def.ignore.iter().any(|i| i == value)) {
+        anyhow::bail!("nilai `{name}` kosong / tidak valid, tidak dikirim ke perangkat");
     }
     let params = app.db.get_params(device_id);
     let mut out: Vec<(String, String, String)> = params
@@ -367,18 +587,25 @@ pub fn expand_set(app: &App, device_id: &str, name: &str, value: &str, typ: &str
 /// getParameterValues / refresh on virtual parameters -> concrete parameter names.
 pub fn expand_get(app: &App, device_id: &str, names: &[String]) -> Vec<String> {
     let params = app.db.get_params(device_id);
+    let root = app.db.get_device(device_id).map(|d| d.root).filter(|r| !r.is_empty()).unwrap_or_else(|| "InternetGatewayDevice.".into());
     let mut out = Vec::new();
     for (name, def) in vparams(app) {
         if !names.is_empty() && !names.contains(&name) {
             continue;
         }
-        let mut hit: Vec<String> = params
-            .iter()
-            .filter(|p| !p.object && def.read.iter().any(|r| pat_match(r, &p.path)))
-            .map(|p| p.path.clone())
-            .collect();
+        let mut pats: Vec<&String> = def.read.iter().collect();
+        for c in &def.cases {
+            pats.extend(c.read.iter());
+        }
+        let pats: Vec<&String> = pats.into_iter().filter(|p| !p.starts_with("DeviceID.")).collect();
+        let mut hit: Vec<String> = params.iter().filter(|p| !p.object && pats.iter().any(|r| pat_match(r, &p.path))).map(|p| p.path.clone()).collect();
         if hit.is_empty() {
-            hit = def.read.iter().filter(|r| !r.contains('*')).cloned().collect();
+            // nothing cached yet: only literal names of this device's data model (others would fault 9005)
+            hit = pats.iter().filter(|r| !r.contains('*') && r.starts_with(root.as_str())).map(|r| r.to_string()).collect();
+        }
+        if def.skip_bridged {
+            let sib: Vec<String> = hit.iter().filter_map(|p| p.rsplit_once('.').map(|(a, _)| format!("{a}.ConnectionType"))).filter(|s| params.iter().any(|p| &p.path == s)).collect();
+            hit.extend(sib);
         }
         out.extend(hit);
     }
@@ -477,92 +704,151 @@ fn vp(desc: &str, read: &[&str], write: &[&str], ignore: &[&str]) -> Value {
     json!({"description": desc, "read": read, "write": write, "ignore": ignore})
 }
 
-fn vpf(desc: &str, read: &[&str], ignore: &[&str], format: &str) -> Value {
-    json!({"description": desc, "read": read, "write": [], "ignore": ignore, "format": format})
+fn vx(desc: &str, read: &[&str], write: &[&str], extra: Value) -> Value {
+    let mut v = json!({"description": desc, "read": read, "write": write, "ignore": []});
+    if let (Some(o), Some(x)) = (v.as_object_mut(), extra.as_object()) {
+        for (k, val) in x {
+            o.insert(k.clone(), val.clone());
+        }
+    }
+    v
 }
 
 /// Bump when `default_vparams` changes; existing installs pick the change up once (see `upgrade_defaults`).
-const VP_DEFAULTS_REV: u32 = 2;
+const VP_DEFAULTS_REV: u32 = 3;
 
-/// Virtual parameters compatible with the BillingHub GenieACS setup (same names, same output).
+const IGD: &str = "InternetGatewayDevice.";
+const WCD: &str = "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.";
+const WLAN: &str = "InternetGatewayDevice.LANDevice.1.WLANConfiguration.";
+
+fn igd(p: &[&str]) -> Vec<String> {
+    p.iter().map(|x| format!("{IGD}{x}")).collect()
+}
+
+fn refs(v: &[String]) -> Vec<&str> {
+    v.iter().map(|s| s.as_str()).collect()
+}
+
+/// Virtual parameters of the BillingHub GenieACS install (db/virtualParameters/*.js + the export), same names,
+/// same candidate order, same output. Comments name the script each one mirrors.
 pub fn default_vparams() -> Vec<(&'static str, Value)> {
-    const W: &str = "InternetGatewayDevice.WANDevice.*.WANConnectionDevice.*.";
-    const L: &str = "InternetGatewayDevice.LANDevice.1.WLANConfiguration.";
-    const IGD: &str = "InternetGatewayDevice.";
-    let ppp_user = format!("{W}WANPPPConnection.*.Username");
-    let ppp_ip = format!("{W}WANPPPConnection.*.ExternalIPAddress");
-    let ppp_mac = format!("{W}WANPPPConnection.*.MACAddress");
-    let lan_mac = format!("{IGD}LANDevice.1.LANHostConfigManagement.MACAddress");
-    let cu_sn = format!("{IGD}DeviceInfo.X_CU_SerialNumber");
-    let rx: Vec<String> = [
+    let w = |slots: &[&str], leaf: &str| -> Vec<String> { slots.iter().map(|s| format!("{WCD}{s}.{leaf}")).collect() };
+    let any_ppp = |leaf: &str| format!("InternetGatewayDevice.WANDevice.*.WANConnectionDevice.*.WANPPPConnection.*.{leaf}");
+    // pppoeUsername.js / pppoePassword.js: WCD 3.1, 2.1, 4.1, 5.1, 1.1, then any; bridged slots skipped
+    let user_keys: Vec<String> = w(&["3.WANPPPConnection.1", "2.WANPPPConnection.1", "4.WANPPPConnection.1", "5.WANPPPConnection.1", "1.WANPPPConnection.1"], "Username").into_iter().chain([any_ppp("Username"), "Device.PPP.Interface.*.Username".into()]).collect();
+    let pass_keys: Vec<String> = w(&["3.WANPPPConnection.1", "2.WANPPPConnection.1", "4.WANPPPConnection.1", "5.WANPPPConnection.1", "1.WANPPPConnection.1"], "Password").into_iter().chain([any_ppp("Password"), "Device.PPP.Interface.*.Password".into()]).collect();
+    // pppoeUsername2.js
+    let mut user2: Vec<String> = w(&["1.WANPPPConnection.1"], "Username");
+    user2.push("InternetGatewayDevice.WANDevice.*.WANConnectionDevice.1.WANPPPConnection.2.Username".into());
+    user2.extend(w(&["2.WANPPPConnection.1", "2.WANPPPConnection.2", "3.WANPPPConnection.1", "3.WANPPPConnection.2", "4.WANPPPConnection.1", "4.WANPPPConnection.2", "5.WANPPPConnection.1"], "Username"));
+    user2.push(any_ppp("Username"));
+    user2.push("Device.PPP.Interface.*.Username".into());
+    let user2_alt = user2.len();
+    user2.extend(igd(&["X_CT-COM_UserInfo.UserName", "X_CU_UserInfo.UserName", "X_CMCC_UserInfo.ServiceName", "X_CMCC_UserInfo.UserName", "DeviceInfo.X_HW_ServiceInfo.UserName"]));
+    user2.push("DeviceID.SerialNumber".into());
+    // pppoeIP (export)
+    let mut ppp_ip: Vec<String> = w(&["1.WANPPPConnection.1"], "ExternalIPAddress");
+    ppp_ip.push("InternetGatewayDevice.WANDevice.*.WANConnectionDevice.1.WANPPPConnection.2.ExternalIPAddress".into());
+    ppp_ip.extend(w(&["2.WANPPPConnection.1", "2.WANPPPConnection.2", "3.WANPPPConnection.1", "4.WANPPPConnection.1", "5.WANPPPConnection.1"], "ExternalIPAddress"));
+    ppp_ip.push(any_ppp("ExternalIPAddress"));
+    ppp_ip.push("Device.IP.Interface.1.IPv4Address.1.IPAddress".into());
+    // IPTR069.js: host of ConnectionRequestURL, WAN IP connections, TR-181, then pppoeIP's list
+    let mut tr069: Vec<String> = vec!["InternetGatewayDevice.ManagementServer.ConnectionRequestURL".into(), "Device.ManagementServer.ConnectionRequestURL".into(), "InternetGatewayDevice.WANDevice.*.WANConnectionDevice.*.WANIPConnection.*.ExternalIPAddress".into()];
+    tr069.extend(w(&["1.WANIPConnection.1", "1.WANIPConnection.2", "2.WANIPConnection.1"], "ExternalIPAddress"));
+    tr069.push("Device.IP.Interface.1.IPv4Address.1.IPAddress".into());
+    tr069.extend(ppp_ip.iter().cloned());
+    // pppoeMac.js / displayMac.js / MacAddress.js / PonMac
+    let ppp_mac = w(&["3.WANPPPConnection.1", "2.WANPPPConnection.1", "4.WANPPPConnection.1", "1.WANPPPConnection.2", "1.WANPPPConnection.1"], "MACAddress");
+    let mut disp_mac = w(&["3.WANPPPConnection.1", "2.WANPPPConnection.1", "4.WANPPPConnection.1", "1.WANPPPConnection.2"], "MACAddress");
+    disp_mac.extend(igd(&["LANDevice.1.LANHostConfigManagement.MACAddress", "DeviceInfo.X_CU_SerialNumber"]));
+    let mut mac = igd(&["LANDevice.1.LANHostConfigManagement.MACAddress"]);
+    mac.extend(w(&["1.WANPPPConnection.1", "1.WANPPPConnection.2"], "MACAddress"));
+    mac.extend(igd(&["DeviceInfo.X_CU_SerialNumber"]));
+    mac.extend(["Device.Ethernet.Interface.1.MACAddress".to_string(), "Device.DeviceInfo.SerialNumber".to_string()]);
+    let pon_mac = igd(&["DeviceInfo.X_CU_SerialNumber", "LANDevice.1.LANHostConfigManagement.MACAddress"]);
+    // WlanPassword.js: wildcard order, then per slot incl. CT-COM / ZTE fields
+    let mut wpa: Vec<String> = vec![format!("{WLAN}*.PreSharedKey.1.KeyPassphrase"), format!("{WLAN}*.KeyPassphrase"), format!("{WLAN}*.PreSharedKey.1.PreSharedKey"), "Device.WiFi.AccessPoint.*.Security.KeyPassphrase".into(), "Device.WiFi.AccessPoint.*.Security.PreSharedKey".into()];
+    wpa.extend([format!("{WLAN}*.X_CT-COM_WPSKeyWord"), format!("{WLAN}*.X_ZTE-COM_Password")]);
+    let wpa_w: Vec<String> = vec![format!("{WLAN}*.PreSharedKey.1.KeyPassphrase"), format!("{WLAN}*.KeyPassphrase"), format!("{WLAN}*.PreSharedKey.1.PreSharedKey"), "Device.WiFi.AccessPoint.*.Security.KeyPassphrase".into(), "Device.WiFi.AccessPoint.*.Security.PreSharedKey".into()];
+    let wlan_rows: Vec<String> = vec![format!("{WLAN}*.SSID"), format!("{WLAN}*.Enable"), format!("{WLAN}*.TotalAssociations"), "Device.WiFi.SSID.*.SSID".into(), "Device.WiFi.SSID.*.Enable".into(), "Device.WiFi.AccessPoint.*.AssociatedDeviceNumberOfEntries".into()];
+    // RXPower (export): vendor order; raw 0.1 uW converted, dBm passed through; "N/A" when absent
+    let rx = igd(&[
         "WANDevice.*.X_ZTE-COM_WANPONInterfaceConfig.RXPower",
         "WANDevice.*.X_CMCC_EponInterfaceConfig.RXPower",
         "WANDevice.*.X_CMCC_GponInterfaceConfig.RXPower",
         "WANDevice.*.X_CT-COM_EponInterfaceConfig.RXPower",
         "WANDevice.*.X_CT-COM_GponInterfaceConfig.RXPower",
         "WANDevice.*.X_CU_WANEPONInterfaceConfig.OpticalTransceiver.RXPower",
-        "WANDevice.*.X_CU_WANGPONInterfaceConfig.OpticalTransceiver.RXPower",
         "WANDevice.*.X_GponInterafceConfig.RXPower",
         "WANDevice.*.X_FH_GponInterfaceConfig.RXPower",
         "X_ALU_OntOpticalParam.RXPower",
+        // not in the GenieACS script, seen on G300L / TR-181 units
+        "WANDevice.*.X_CU_WANGPONInterfaceConfig.OpticalTransceiver.RXPower",
         "DeviceInfo.XponInterface.RXPower",
-    ]
-    .iter()
-    .map(|p| format!("{IGD}{p}"))
-    .chain(["Device.Optical.Interface.*.Stats.SignalRxPower".to_string()])
-    .collect();
-    let temp: Vec<String> = [
-        "WANDevice.*.X_CU_WANEPONInterfaceConfig.OpticalTransceiver.Temperature",
-        "WANDevice.*.X_CU_WANGPONInterfaceConfig.OpticalTransceiver.Temperature",
-        "WANDevice.*.X_ZTE-COM_WANPONInterfaceConfig.TransceiverTemperature",
-        "WANDevice.*.X_CMCC_EponInterfaceConfig.TransceiverTemperature",
-        "WANDevice.*.X_CMCC_GponInterfaceConfig.TransceiverTemperature",
-        "WANDevice.*.X_GponInterafceConfig.TransceiverTemperature",
-        "WANDevice.*.X_CT-COM_EponInterfaceConfig.TransceiverTemperature",
-        "WANDevice.*.X_CT-COM_GponInterfaceConfig.TransceiverTemperature",
-        "WANDevice.*.X_FH_GponInterfaceConfig.TransceiverTemperature",
-    ]
-    .iter()
-    .map(|p| format!("{IGD}{p}"))
-    .collect();
-    fn r(v: &[String]) -> Vec<&str> {
-        v.iter().map(|s| s.as_str()).collect()
-    }
+    ]);
+    let rx: Vec<String> = rx.into_iter().chain(["Device.Optical.Interface.*.Stats.SignalRxPower".to_string()]).collect();
+    // gettemp (export)
+    let temp = igd(&[
+        "WANDevice.1.X_CU_WANEPONInterfaceConfig.OpticalTransceiver.Temperature",
+        "WANDevice.1.X_CU_WANGPONInterfaceConfig.OpticalTransceiver.Temperature",
+        "WANDevice.1.X_ZTE-COM_WANPONInterfaceConfig.TransceiverTemperature",
+        "WANDevice.1.X_CMCC_EponInterfaceConfig.TransceiverTemperature",
+        "WANDevice.1.X_CMCC_GponInterfaceConfig.TransceiverTemperature",
+        "WANDevice.1.X_GponInterafceConfig.TransceiverTemperature",
+        "WANDevice.1.X_CT-COM_EponInterfaceConfig.TransceiverTemperature",
+        "WANDevice.1.X_CT-COM_GponInterfaceConfig.TransceiverTemperature",
+        "WANDevice.1.X_FH_GponInterfaceConfig.TransceiverTemperature",
+    ]);
+    // superAdmin.js / export superPassword, userAdmin, userPassword
+    let sa_r = igd(&["X_CU_Function.Web.AdminName", "UserInterface.X_ZTE-COM_WebUserInfo.AdminName", "UserInterface.X_HW_WebUserInfo.2.UserName", "X_Authentication.WebAccount.UserName", "User.1.Username", "X_ZTE-COM_UserInterface.X_ZTE-COM_WebUserInfo.AdminName", "DeviceInfo.X_CMCC_TeleComAccount.Username", "DeviceInfo.X_CT-COM_TeleComAccount.Username"]);
+    let mut sa_w = sa_r.clone();
+    sa_w.extend(igd(&["X_CU_Function.ServiceMgt.LocalAdminName"]));
+    let sp_r = igd(&["X_CU_Function.Web.AdminPassword", "X_Authentication.WebAccount.Password", "UserInterface.X_HW_WebUserInfo.2.Password", "DeviceInfo.X_CT-COM_TeleComAccount.Password", "DeviceInfo.X_CMCC_TeleComAccount.Password", "DeviceInfo.X_FH_Account.X_FH_WebUserInfo.WebSuperPassword", "User.1.Password", "UserInterface.X_ZTE-COM_WebUserInfo.AdminPassword", "X_ZTE-COM_UserInterface.X_ZTE-COM_WebUserInfo.AdminPassword"]);
+    let ua_r = igd(&["X_CU_Function.Web.UserName", "UserInterface.X_ZTE-COM_WebUserInfo.UserName", "UserInterface.X_HW_WebUserInfo.1.UserName", "DeviceInfo.X_FH_Account.X_FH_WebUserInfo.WebUsername", "User.2.Username", "X_ZTE-COM_UserInterface.X_ZTE-COM_WebUserInfo.UserName"]);
+    let up_r = igd(&["X_CU_Function.Web.UserPassword", "UserInterface.X_ZTE-COM_WebUserInfo.UserPassword", "UserInterface.X_HW_WebUserInfo.1.Password", "DeviceInfo.X_FH_Account.X_FH_WebUserInfo.WebPassword", "User.2.Password", "X_ZTE-COM_UserInterface.X_ZTE-COM_WebUserInfo.UserPassword"]);
+    let ppp_up = vec![format!("{WCD}*.WANPPPConnection.*.Uptime")];
+    let empty = json!({"default": ""});
     vec![
-        ("pppoeUsername", vp("Username PPPoE (semua slot WAN)", &[&ppp_user, "Device.PPP.Interface.*.Username"], &[&ppp_user, "Device.PPP.Interface.*.Username"], &[])),
+        ("pppoeUsername", vx("Username PPPoE (WCD 3,2,4,5,1 lalu semua slot)", &refs(&user_keys), &[&any_ppp("Username"), "Device.PPP.Interface.*.Username"], json!({"skipBridged": true, "default": ""}))),
+        ("pppoePassword", vx("Password PPPoE", &refs(&pass_keys), &[&any_ppp("Password"), "Device.PPP.Interface.*.Password"], json!({"skipBridged": true, "default": ""}))),
+        ("pppoeUsername2", vx("Username PPPoE, cadangan info layanan / serial", &refs(&user2), &[], json!({"skipBridged": true, "ignore": ["default", "admin", "root", "user"], "ignoreFrom": user2_alt, "default": ""}))),
+        ("pppoeIP", vx("IP WAN PPPoE", &refs(&ppp_ip), &[], json!({"skipBridged": true, "ignore": ["0.0.0.0"], "default": ""}))),
+        ("IPTR069", vx("IP manajemen TR-069 (host ConnectionRequestURL)", &refs(&tr069), &[], json!({"skipBridged": true, "ignore": ["0.0.0.0"], "format": "urlhost", "default": ""}))),
+        ("pppoeMac", vx("MAC WAN PPPoE", &refs(&ppp_mac), &[], json!({"skipBridged": true, "ignore": ["00:00:00:00:00:00"], "default": ""}))),
+        ("displayMac", vx("MAC untuk ditampilkan", &refs(&disp_mac), &[], json!({"skipBridged": true, "ignore": ["00:00:00:00:00:00", "0:0:0:0:0:0"], "default": ""}))),
+        ("MacAddress", vx("MAC perangkat", &refs(&mac), &[], empty.clone())),
+        ("PonMac", vx("MAC PON", &refs(&pon_mac), &[], json!({"default": "", "cases": [{"when": {"DeviceID.Manufacturer": "ZIONCOM"}, "read": [format!("{WCD}1.WANPPPConnection.1.MACAddress")]}]}))),
+        ("getSSID", vx("SSID utama (slot 1, atau slot aktif dengan klien terbanyak)", &refs(&wlan_rows), &[&format!("{WLAN}1.SSID"), "Device.WiFi.SSID.1.SSID"], json!({"format": "wlanSsid", "default": ""}))),
+        ("SSID", vx("Semua SSID aktif", &refs(&wlan_rows), &[], json!({"format": "wlanSsidList", "default": "Unknown"}))),
+        ("activedevices", vx("Jumlah klien WiFi di SSID utama", &refs(&wlan_rows), &[], json!({"format": "wlanClients", "default": 0}))),
+        ("WlanPassword", vx("Password WiFi", &refs(&wpa), &refs(&wpa_w), json!({"ignore": ["(write-only)", "(hidden)", "blank"], "default": ""}))),
+        ("RXPower", vx("Redaman optik (dBm)", &refs(&rx), &[], json!({"format": "dbm", "default": "N/A"}))),
+        ("gettemp", vx("Suhu modul optik (°C)", &refs(&temp), &[], json!({"format": "temp", "default": "N/A"}))),
+        ("getponmode", vx("Mode PON (GPON / EPON / Ethernet)", &["InternetGatewayDevice.WANDevice.*.WANCommonInterfaceConfig.WANAccessType"], &[], json!({"format": "ponmode", "default": "Ethernet", "cases": [{"when": {"DeviceID.Manufacturer": "RAISECOM"}, "value": "GPON"}]}))),
+        ("getdeviceuptime", vx("Uptime perangkat", &["InternetGatewayDevice.DeviceInfo.UpTime", "Device.DeviceInfo.UpTime"], &[], json!({"format": "duration", "default": ""}))),
+        ("getpppuptime", vx("Uptime PPPoE", &refs(&ppp_up), &[], json!({"format": "duration", "default": ""}))),
+        ("getSerialNumber", vx("Serial number (teks)", &["DeviceID.SerialNumber"], &[], json!({"format": "serial", "default": ""}))),
+        ("superAdmin", vx("Username admin web ONT", &refs(&sa_r), &refs(&sa_w), empty.clone())),
+        ("superPassword", vx("Password admin web ONT", &refs(&sp_r), &refs(&sp_r), empty.clone())),
+        ("userAdmin", vx("Username user web ONT", &refs(&ua_r), &refs(&ua_r), empty.clone())),
+        ("userPassword", vx("Password user web ONT", &refs(&up_r), &refs(&up_r), empty)),
+    ]
+}
+
+/// Built-in virtual parameters shipped by v0.1.0/v0.1.1, to recognise ones nobody edited.
+fn legacy_defaults_v1() -> Vec<(&'static str, Value)> {
+    const W: &str = "InternetGatewayDevice.WANDevice.*.WANConnectionDevice.*.";
+    const L: &str = "InternetGatewayDevice.LANDevice.1.WLANConfiguration.";
+    vec![
+        ("pppoeUsername", vp("Username PPPoE (semua slot WAN)", &[&format!("{W}WANPPPConnection.*.Username"), "Device.PPP.Interface.*.Username"], &[&format!("{W}WANPPPConnection.*.Username"), "Device.PPP.Interface.*.Username"], &[])),
         ("pppoePassword", vp("Password PPPoE", &[&format!("{W}WANPPPConnection.*.Password"), "Device.PPP.Interface.*.Password"], &[&format!("{W}WANPPPConnection.*.Password"), "Device.PPP.Interface.*.Password"], &[])),
-        (
-            "pppoeUsername2",
-            vpf(
-                "Username PPPoE, cadangan dari info layanan / serial",
-                &[&ppp_user, "Device.PPP.Interface.*.Username", "InternetGatewayDevice.X_CT-COM_UserInfo.UserName", "InternetGatewayDevice.X_CU_UserInfo.UserName", "InternetGatewayDevice.X_CMCC_UserInfo.ServiceName", "InternetGatewayDevice.X_CMCC_UserInfo.UserName", "InternetGatewayDevice.DeviceInfo.X_HW_ServiceInfo.UserName", "InternetGatewayDevice.DeviceInfo.SerialNumber", "Device.DeviceInfo.SerialNumber"],
-                &["admin", "default", "root", "user"],
-                "",
-            ),
-        ),
         ("getSSID", vp("SSID utama", &[&format!("{L}1.SSID"), &format!("{L}*.SSID"), "Device.WiFi.SSID.1.SSID"], &[&format!("{L}1.SSID"), "Device.WiFi.SSID.1.SSID"], &[])),
         ("WlanPassword", vp("Password WiFi (semua SSID)", &[&format!("{L}*.KeyPassphrase"), &format!("{L}*.PreSharedKey.1.KeyPassphrase"), &format!("{L}*.PreSharedKey.1.PreSharedKey"), "Device.WiFi.AccessPoint.*.Security.KeyPassphrase"], &[&format!("{L}*.KeyPassphrase"), &format!("{L}*.PreSharedKey.1.KeyPassphrase"), "Device.WiFi.AccessPoint.*.Security.KeyPassphrase"], &["(write-only)", "(hidden)", "blank"])),
-        (
-            "activedevices",
-            vpf(
-                "Jumlah klien WiFi (semua SSID)",
-                &[&format!("{L}*.TotalAssociations"), &format!("{L}*.WLAN_AssociatedDeviceNumberOfEntries"), "Device.WiFi.AccessPoint.*.AssociatedDeviceNumberOfEntries", &format!("{L}1.TotalAssociations"), "Device.WiFi.AccessPoint.1.AssociatedDeviceNumberOfEntries"],
-                &[],
-                "sum",
-            ),
-        ),
-        ("IPTR069", vp("IP WAN / TR-069", &[&ppp_ip, &format!("{W}WANIPConnection.*.ExternalIPAddress"), "Device.IP.Interface.*.IPv4Address.*.IPAddress"], &[], &["0.0.0.0"])),
-        ("pppoeIP", vp("IP WAN PPPoE", &[&ppp_ip, "Device.IP.Interface.*.IPv4Address.*.IPAddress"], &[], &["0.0.0.0"])),
-        ("pppoeMac", vp("MAC WAN PPPoE", &[&ppp_mac], &[], &[])),
-        ("MacAddress", vp("MAC perangkat", &[&ppp_mac, &format!("{W}WANIPConnection.*.MACAddress"), "InternetGatewayDevice.LANDevice.1.LANEthernetInterfaceConfig.1.MACAddress", "Device.Ethernet.Interface.1.MACAddress"], &[], &[])),
-        ("PonMac", vp("MAC PON", &[&cu_sn, &lan_mac, &ppp_mac], &[], &["00:00:00:00:00:00"])),
-        ("displayMac", vp("MAC untuk ditampilkan", &[&ppp_mac, &lan_mac, &cu_sn, "Device.Ethernet.Interface.1.MACAddress"], &[], &["00:00:00:00:00:00", "0:0:0:0:0:0"])),
-        ("RXPower", vpf("Redaman optik (dBm)", &r(&rx), &[], "dbm")),
-        ("gettemp", vpf("Suhu modul optik (°C)", &r(&temp), &[], "temp")),
-        ("getponmode", vpf("Mode PON (GPON / EPON)", &["InternetGatewayDevice.WANDevice.*.WANCommonInterfaceConfig.WANAccessType", "InternetGatewayDevice.DeviceInfo.X_HW_UpPortMode"], &[], "ponmode")),
-        ("getdeviceuptime", vpf("Uptime perangkat", &["InternetGatewayDevice.DeviceInfo.UpTime", "Device.DeviceInfo.UpTime"], &[], "duration")),
-        ("getpppuptime", vpf("Uptime PPPoE", &[&format!("{W}WANPPPConnection.*.Uptime"), "Device.PPP.Interface.*.X_MIKROTIK_Uptime"], &[], "duration")),
-        ("getSerialNumber", vpf("Serial number (teks)", &["InternetGatewayDevice.DeviceInfo.SerialNumber", "Device.DeviceInfo.SerialNumber"], &[], "serial")),
+        ("activedevices", vp("Jumlah klien WiFi SSID 1", &[&format!("{L}1.TotalAssociations"), "Device.WiFi.AccessPoint.1.AssociatedDeviceNumberOfEntries"], &[], &[])),
+        ("IPTR069", vp("IP WAN / TR-069", &[&format!("{W}WANPPPConnection.*.ExternalIPAddress"), &format!("{W}WANIPConnection.*.ExternalIPAddress"), "Device.IP.Interface.*.IPv4Address.*.IPAddress"], &[], &["0.0.0.0"])),
+        ("pppoeMac", vp("MAC WAN PPPoE", &[&format!("{W}WANPPPConnection.*.MACAddress")], &[], &[])),
+        ("MacAddress", vp("MAC perangkat", &[&format!("{W}WANPPPConnection.*.MACAddress"), &format!("{W}WANIPConnection.*.MACAddress"), "InternetGatewayDevice.LANDevice.1.LANEthernetInterfaceConfig.1.MACAddress", "Device.Ethernet.Interface.1.MACAddress"], &[], &[])),
+        ("RXPower", vp("Redaman optik (dBm)", &["InternetGatewayDevice.WANDevice.*.X_GponInterafceConfig.RXPower", "InternetGatewayDevice.WANDevice.*.X_ZTE-COM_WANPONInterfaceConfig.RXPower", "InternetGatewayDevice.WANDevice.*.X_CT-COM_GponInterfaceConfig.RXPower", "InternetGatewayDevice.WANDevice.*.X_FH_GponInterfaceConfig.RXPower", "Device.Optical.Interface.*.Stats.SignalRxPower"], &[], &[])),
         ("superAdmin", vp("Username admin web ONT", &["InternetGatewayDevice.UserInterface.X_HW_WebUserInfo.2.UserName", "InternetGatewayDevice.X_ZTE-COM_UserInterface.X_ZTE-COM_WebUserInfo.AdminName", "InternetGatewayDevice.UserInterface.X_ZTE-COM_WebUserInfo.AdminName", "InternetGatewayDevice.X_CU_Function.Web.AdminName", "InternetGatewayDevice.User.1.Username"], &["InternetGatewayDevice.UserInterface.X_HW_WebUserInfo.2.UserName", "InternetGatewayDevice.X_ZTE-COM_UserInterface.X_ZTE-COM_WebUserInfo.AdminName", "InternetGatewayDevice.UserInterface.X_ZTE-COM_WebUserInfo.AdminName", "InternetGatewayDevice.X_CU_Function.Web.AdminName", "InternetGatewayDevice.User.1.Username"], &[])),
     ]
 }
@@ -578,23 +864,24 @@ pub fn seed_defaults(app: &App) {
     upgrade_defaults(app);
 }
 
-/// Once per `VP_DEFAULTS_REV`: add built-in virtual parameters that are missing, and refresh a built-in one
-/// only while it still looks untouched (no conversion yet, and every read/write path is one the new default
-/// also has). Virtual parameters an admin wrote or extended are left alone.
+/// Once per `VP_DEFAULTS_REV`: add built-in virtual parameters that are missing, and replace a built-in one
+/// that nobody edited (identical to what an older version shipped, or only reading paths the new one reads).
+/// Virtual parameters an admin wrote or changed are left alone.
 pub fn upgrade_defaults(app: &App) {
     let rev: u32 = app.db.get_settings().get("vparamDefaultsRev").and_then(|v| v.parse().ok()).unwrap_or(1);
     if rev >= VP_DEFAULTS_REV {
         return;
     }
     let have: HashMap<String, Value> = app.db.list_rules("vparam").into_iter().collect();
-    let strs = |v: &Value, k: &str| -> Vec<String> { v[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default() };
+    let legacy: HashMap<&str, VDef> = legacy_defaults_v1().into_iter().filter_map(|(n, v)| serde_json::from_value(v).ok().map(|d| (n, d))).collect();
     for (name, def) in default_vparams() {
-        let replace = match have.get(name) {
-            None => true,
+        let new: VDef = serde_json::from_value(def.clone()).expect("default vparam");
+        let replace = match have.get(name).and_then(|v| serde_json::from_value::<VDef>(v.clone()).ok()) {
+            None => !have.contains_key(name),
             Some(old) => {
-                let untouched_format = old.get("format").and_then(|f| f.as_str()).unwrap_or("").is_empty();
-                let (nr, nw) = (strs(&def, "read"), strs(&def, "write"));
-                untouched_format && strs(old, "read").iter().all(|p| nr.contains(p)) && strs(old, "write").iter().all(|p| nw.contains(p)) && old != &def
+                let shipped = legacy.get(name).map(|l| *l == old).unwrap_or(false);
+                let narrower = old.format.is_empty() && old.cases.is_empty() && old.read.iter().all(|p| new.read.contains(p)) && old.write.iter().all(|p| new.write.contains(p));
+                old != new && (shipped || narrower)
             }
         };
         if replace {
@@ -767,7 +1054,10 @@ mod tests {
         assert_eq!(convert("dbm", "40").as_deref(), Some("-23.97"), "EPON raw 0.1 uW");
         assert_eq!(convert("dbm", "157").as_deref(), Some("-18.04"));
         assert_eq!(convert("dbm", "-14.012095 dBm").as_deref(), Some("-14.01"), "G300L string with unit");
-        assert_eq!(convert("dbm", "-20.5").as_deref(), Some("-20.50"));
+        assert_eq!(convert("dbm", "-20.5").as_deref(), Some("-20.5"), "dBm passed through as reported");
+        assert_eq!(convert("urlhost", "http://10.3.64.7:7547/tr069").as_deref(), Some("10.3.64.7"));
+        assert_eq!(convert("urlhost", "http://0.0.0.0:7547/"), None);
+        assert_eq!(convert("urlhost", "10.1.1.1").as_deref(), Some("10.1.1.1"));
         assert_eq!(convert("dbm", "0"), None, "no light / no reading");
         assert_eq!(convert("dbm", "abc"), None);
         assert_eq!(convert("temp", "45").as_deref(), Some("45"));
@@ -801,7 +1091,13 @@ mod tests {
         let rx: VDef = serde_json::from_value(app.db.list_rules("vparam").into_iter().find(|(n, _)| n == "RXPower").unwrap().1).unwrap();
         assert_eq!(rx.format, "dbm");
         // an install from before: old RXPower, a customised getSSID, no gettemp
-        app.db.put_rule("vparam", "RXPower", &vp("Redaman optik (dBm)", &["InternetGatewayDevice.WANDevice.*.X_GponInterafceConfig.RXPower", "InternetGatewayDevice.DeviceInfo.XponInterface.RXPower"], &[], &[]));
+        let legacy: HashMap<&str, Value> = legacy_defaults_v1().into_iter().collect();
+        app.db.put_rule("vparam", "RXPower", &legacy["RXPower"]);
+        app.db.put_rule("vparam", "pppoeUsername", &legacy["pppoeUsername"]);
+        let mut edited = legacy["superAdmin"].clone();
+        edited["read"] = json!(["X.Custom.Admin"]);
+        app.db.put_rule("vparam", "superAdmin", &edited);
+        app.db.delete_rule("vparam", "superPassword");
         app.db.put_rule("vparam", "getSSID", &vp("custom", &["X.Custom.SSID"], &[], &[]));
         app.db.delete_rule("vparam", "gettemp");
         app.db.set_setting("vparamDefaultsRev", "1");
@@ -810,9 +1106,172 @@ mod tests {
         assert_eq!(all["RXPower"]["format"], json!("dbm"), "untouched built-in upgraded");
         assert_eq!(all["getSSID"]["read"], json!(["X.Custom.SSID"]), "admin change kept");
         assert!(all.contains_key("gettemp"), "missing built-in added");
+        assert_eq!(all["pppoeUsername"]["skipBridged"], json!(true), "v0.1.0 built-in upgraded");
+        assert_eq!(all["superAdmin"]["read"], json!(["X.Custom.Admin"]), "edited built-in kept");
+        assert!(all.contains_key("superPassword"));
+        // every v0.1.0 built-in, also with the extra paths added on a live server (RXPower on Dion's ACS), is
+        // covered by the new definition, so it gets upgraded
+        let new: HashMap<&str, VDef> = default_vparams().into_iter().map(|(n, v)| (n, serde_json::from_value(v).unwrap())).collect();
+        for (n, v) in legacy_defaults_v1() {
+            let old: VDef = serde_json::from_value(v).unwrap();
+            let missing: Vec<&String> = old.read.iter().filter(|p| !new[n].read.contains(p)).collect();
+            let wmissing: Vec<&String> = old.write.iter().filter(|p| !new[n].write.contains(p)).collect();
+            println!("{n}: read not in new {missing:?}, write not in new {wmissing:?}");
+        }
+        let mut dion: VDef = serde_json::from_value(legacy["RXPower"].clone()).unwrap();
+        dion.read.push("InternetGatewayDevice.WANDevice.*.X_CT-COM_EponInterfaceConfig.RXPower".into());
+        dion.read.push("InternetGatewayDevice.DeviceInfo.XponInterface.RXPower".into());
+        assert!(dion.read.iter().all(|p| new["RXPower"].read.contains(p)), "Dion's edited RXPower upgradable");
         // runs once per revision
         app.db.delete_rule("vparam", "gettemp");
         upgrade_defaults(&app);
         assert!(!app.db.list_rules("vparam").iter().any(|(n, _)| n == "gettemp"), "not re-added on every start");
     }
+
+    /// Each built-in virtual parameter against the GenieACS script it replaces (db/virtualParameters/*.js).
+    #[test]
+    fn builtin_vparams_follow_genieacs_scripts() {
+        let defs: HashMap<&str, VDef> = default_vparams().into_iter().map(|(n, v)| (n, serde_json::from_value(v).unwrap())).collect();
+        let val = |name: &str, rows: &[(&str, &str)]| -> String {
+            let r: Vec<(&str, Option<&str>, &str, i64)> = rows.iter().map(|(p, v)| (*p, Some(*v), "xsd:string", 0)).collect();
+            vp_value(&defs[name], r.iter().copied()).map(|x| x.0).unwrap_or_else(|| "<none>".into())
+        };
+        const W: &str = "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.";
+        let k = |s: &str| format!("{W}{s}");
+        // pppoeUsername: WCD 3,2,4,5 before 1; a bridged slot is skipped
+        let (u1, u2, ct2, u3) = (k("1.WANPPPConnection.1.Username"), k("2.WANPPPConnection.1.Username"), k("2.WANPPPConnection.1.ConnectionType"), k("3.WANPPPConnection.1.Username"));
+        assert_eq!(val("pppoeUsername", &[(&u1, "one"), (&u2, "two")]), "two");
+        assert_eq!(val("pppoeUsername", &[(&u1, "one"), (&u2, "two"), (&ct2, "PPPoE_Bridged")]), "one");
+        assert_eq!(val("pppoeUsername", &[(&u1, "one"), (&u3, "three")]), "three");
+        assert_eq!(val("pppoeUsername", &[]), "", "GenieACS returns an empty string");
+        // pppoeUsername2: WCD 1 first, generic service names skipped, serial last
+        let info = "InternetGatewayDevice.X_CT-COM_UserInfo.UserName";
+        assert_eq!(val("pppoeUsername2", &[(&u1, "one"), (&u2, "two")]), "one");
+        assert_eq!(val("pppoeUsername2", &[(info, "admin"), ("DeviceID.SerialNumber", "ZTEG1")]), "ZTEG1");
+        assert_eq!(val("pppoeUsername2", &[(info, "budi"), ("DeviceID.SerialNumber", "ZTEG1")]), "budi");
+        // pppoeIP skips 0.0.0.0
+        let ip1 = k("1.WANPPPConnection.1.ExternalIPAddress");
+        let ip3 = k("3.WANPPPConnection.1.ExternalIPAddress");
+        assert_eq!(val("pppoeIP", &[(&ip1, "0.0.0.0"), (&ip3, "10.9.9.9")]), "10.9.9.9");
+        // IPTR069: ConnectionRequestURL host, else WAN IP, else the PPPoE IP
+        let cr = "InternetGatewayDevice.ManagementServer.ConnectionRequestURL";
+        let mg = k("2.WANIPConnection.1.ExternalIPAddress");
+        assert_eq!(val("IPTR069", &[(cr, "http://10.50.1.2:7547/abc"), (&mg, "172.16.0.9")]), "10.50.1.2");
+        assert_eq!(val("IPTR069", &[(cr, "http://0.0.0.0:7547/"), (&mg, "172.16.0.9")]), "172.16.0.9");
+        assert_eq!(val("IPTR069", &[(cr, "http://127.0.0.1:7547/"), (&ip1, "10.1.1.1")]), "10.1.1.1");
+        // pppoeMac / displayMac: zero MAC ignored, LAN MAC as display fallback
+        let m1 = k("1.WANPPPConnection.1.MACAddress");
+        let m2 = k("2.WANPPPConnection.1.MACAddress");
+        let lan = "InternetGatewayDevice.LANDevice.1.LANHostConfigManagement.MACAddress";
+        assert_eq!(val("pppoeMac", &[(&m2, "00:00:00:00:00:00"), (&m1, "aa:bb")]), "aa:bb");
+        assert_eq!(val("displayMac", &[(&m1, "aa:bb"), (lan, "cc:dd")]), "cc:dd", "displayMac never reads WCD 1.1");
+        assert_eq!(val("MacAddress", &[(&m1, "aa:bb"), (lan, "cc:dd")]), "cc:dd", "LAN MAC first");
+        // PonMac: ZIONCOM reads the WAN MAC
+        let cu = "InternetGatewayDevice.DeviceInfo.X_CU_SerialNumber";
+        assert_eq!(val("PonMac", &[(cu, "11:22"), (&m1, "aa:bb")]), "11:22");
+        assert_eq!(val("PonMac", &[(cu, "11:22"), (&m1, "aa:bb"), ("DeviceID.Manufacturer", "ZIONCOM")]), "aa:bb");
+        // getSSID / activedevices: SSID 1 if set and enabled, else the enabled SSID with most clients
+        let l = |s: &str| format!("InternetGatewayDevice.LANDevice.1.WLANConfiguration.{s}");
+        let (s1, e1, a1, s2, a2, s5, a5) = (l("1.SSID"), l("1.Enable"), l("1.TotalAssociations"), l("2.SSID"), l("2.TotalAssociations"), l("5.SSID"), l("5.TotalAssociations"));
+        let on = [(s1.as_str(), "A"), (e1.as_str(), "1"), (a1.as_str(), "2"), (s5.as_str(), "E"), (a5.as_str(), "7")];
+        assert_eq!(val("getSSID", &on), "A");
+        assert_eq!(val("activedevices", &on), "2");
+        let off = [(s1.as_str(), "A"), (e1.as_str(), "false"), (a1.as_str(), "2"), (s2.as_str(), "B"), (a2.as_str(), "3"), (s5.as_str(), "E"), (a5.as_str(), "7")];
+        assert_eq!(val("getSSID", &off), "E");
+        assert_eq!(val("activedevices", &off), "7");
+        assert_eq!(val("activedevices", &[]), "0");
+        assert_eq!(val("SSID", &[]), "Unknown");
+        // WlanPassword: placeholders are not passwords; CT-COM field as last resort
+        let kp = l("1.KeyPassphrase");
+        let ct = l("1.X_CT-COM_WPSKeyWord");
+        assert_eq!(val("WlanPassword", &[(&kp, "(write-only)"), (&ct, "rahasia1")]), "rahasia1");
+        // RXPower / gettemp / getponmode defaults and special cases
+        assert_eq!(val("RXPower", &[]), "N/A");
+        assert_eq!(val("gettemp", &[]), "N/A");
+        assert_eq!(val("getponmode", &[]), "Ethernet");
+        let at = "InternetGatewayDevice.WANDevice.1.WANCommonInterfaceConfig.WANAccessType";
+        assert_eq!(val("getponmode", &[(at, "Ethernet"), ("DeviceID.Manufacturer", "Raisecom")]), "GPON");
+        // getSerialNumber: hex vendor id decoded, kept as is on EPON
+        assert_eq!(val("getSerialNumber", &[("DeviceID.SerialNumber", "48575443DF6A2308")]), "HWTCDF6A2308");
+        assert_eq!(val("getSerialNumber", &[("DeviceID.SerialNumber", "48575443DF6A2308"), (at, "EPON")]), "48575443DF6A2308");
+        // web accounts
+        assert_eq!(val("superAdmin", &[("InternetGatewayDevice.User.1.Username", "telecomadmin")]), "telecomadmin");
+        assert_eq!(val("superPassword", &[("InternetGatewayDevice.DeviceInfo.X_FH_Account.X_FH_WebUserInfo.WebSuperPassword", "fh")]), "fh");
+        assert_eq!(val("userAdmin", &[("InternetGatewayDevice.UserInterface.X_HW_WebUserInfo.1.UserName", "root")]), "root");
+        assert!(defs["superAdmin"].write.iter().any(|w| w.ends_with("X_CU_Function.ServiceMgt.LocalAdminName")));
+        assert!(defs["WlanPassword"].write.iter().any(|w| w.ends_with("PreSharedKey.1.PreSharedKey")));
+        assert!(defs["getpppuptime"].read.iter().all(|r| r.starts_with(WCD)));
+    }
+
+
+    /// cargo test --release --lib -- --ignored --nocapture bench_nbi_vparams
+    #[test]
+    #[ignore]
+    fn bench_nbi_vparams() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::Config::default();
+        cfg.db_path = dir.path().join("t.db").display().to_string();
+        let app = crate::app::App::new(cfg).unwrap();
+        let n: usize = std::env::var("BENCH_DEVICES").ok().and_then(|v| v.parse().ok()).unwrap_or(1000);
+        for i in 0..n {
+            let sim = crate::sim::SimCpe::new(i, "BENCH", "http://127.0.0.1:1/cr", "http://127.0.0.1:1/");
+            let id = format!("00259E-EG8145V5-BENCH{i:06}");
+            app.db
+                .inform_device(&crate::db::InformInfo { id: &id, oui: "00259E", product_class: "EG8145V5", serial: &format!("BENCH{i:06}"), manufacturer: "Huawei", ip: "", root: "InternetGatewayDevice.", boot: false, bootstrap: false, now: 1 })
+                .unwrap();
+            let mut vals: Vec<(String, String, String)> = sim.params.iter().map(|(k, v)| (k.clone(), v.0.clone(), v.1.clone())).collect();
+            // a real ONT: ~800 parameters (hosts, WiFi slots, WAN slots, vendor objects)
+            for h in 1..=30 {
+                for f in ["HostName", "IPAddress", "MACAddress", "Active", "InterfaceType", "AddressSource", "LeaseTimeRemaining", "Layer2Interface"] {
+                    vals.push((format!("InternetGatewayDevice.LANDevice.1.Hosts.Host.{h}.{f}"), "x".into(), "xsd:string".into()));
+                }
+            }
+            for s in 1..=8 {
+                for f in 0..40 {
+                    vals.push((format!("InternetGatewayDevice.LANDevice.1.WLANConfiguration.{s}.X_Field{f}"), "x".into(), "xsd:string".into()));
+                }
+            }
+            for c in 1..=4 {
+                for f in 0..40 {
+                    vals.push((format!("InternetGatewayDevice.WANDevice.1.WANConnectionDevice.{c}.WANIPConnection.1.X_Field{f}"), "x".into(), "xsd:string".into()));
+                }
+            }
+            for f in 0..60 {
+                vals.push((format!("InternetGatewayDevice.X_HW_Security.X_Field{f}"), "x".into(), "xsd:string".into()));
+                vals.push((format!("InternetGatewayDevice.DeviceInfo.X_Field{f}"), "x".into(), "xsd:string".into()));
+            }
+            app.db.upsert_values(&id, &vals, 1);
+        }
+        let rows = app.db.get_params("00259E-EG8145V5-BENCH000000").len();
+        let t = std::time::Instant::now();
+        let (total, docs) = crate::nbi::search_devices(&app, &json!({}), Some(&["_id".to_string(), "VirtualParameters".to_string()]), None, 0, None);
+        let all_ms = t.elapsed().as_millis();
+        assert_eq!(total, n);
+        assert!(docs[0]["VirtualParameters"]["pppoeUsername"]["_value"].is_string());
+        let t = std::time::Instant::now();
+        let (hit, _) = crate::nbi::search_devices(&app, &json!({"VirtualParameters.pppoeUsername": "pel0500@isp"}), Some(&["_id".to_string(), "VirtualParameters.RXPower".to_string()]), None, 0, None);
+        let search_ms = t.elapsed().as_millis();
+        assert_eq!(hit, 1);
+        let t = std::time::Instant::now();
+        let id = "00259E-EG8145V5-BENCH000500";
+        let (one, _) = crate::nbi::search_devices(&app, &json!({"_id": id}), Some(&["_id".to_string(), "VirtualParameters".to_string()]), None, 0, None);
+        let one_ms = t.elapsed().as_micros();
+        let defs = vparams(&app);
+        let devs = app.db.list_devices();
+        let t = std::time::Instant::now();
+        let pats = read_patterns(&defs).unwrap();
+        let mut nrows = 0;
+        for d in &devs {
+            nrows += app.db.get_params_matching(&d.id, &pats).len();
+        }
+        let load_ms = t.elapsed().as_millis();
+        let t = std::time::Instant::now();
+        for d in &devs {
+            vp_rows_for(&app, &defs, d);
+        }
+        println!("baca baris VP {load_ms} ms ({nrows} baris), baca+hitung {} ms, {} pola", t.elapsed().as_millis(), pats.len());
+        assert_eq!(one, 1);
+        println!("{n} perangkat ({rows} param/perangkat): semua VP {all_ms} ms, cari pppoeUsername {search_ms} ms, satu perangkat {one_ms} us");
+    }
+
 }

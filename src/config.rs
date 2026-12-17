@@ -41,6 +41,11 @@ pub struct Config {
     pub refresh_on_bootstrap: bool,
     /// Refresh the summary subtrees at most every N seconds (0 = never).
     pub summary_refresh_secs: i64,
+    /// Re-read fast-changing values (optical power, temperature, uptime, WAN IP, WiFi client count, LAN
+    /// hosts) at most every N seconds (0 = off). GenieACS re-read them on every inform.
+    pub live_refresh_secs: i64,
+    /// Look for new / gone LAN hosts and WiFi clients (GetParameterNames) at most every N seconds (0 = off).
+    pub hosts_refresh_secs: i64,
     /// Summary subtrees, relative to the data-model root ("InternetGatewayDevice." / "Device.").
     pub summary_igd: Vec<String>,
     pub summary_tr181: Vec<String>,
@@ -87,6 +92,8 @@ impl Default for Config {
             periodic_inform_interval: 0,
             refresh_on_bootstrap: true,
             summary_refresh_secs: 3600,
+            live_refresh_secs: 180,
+            hosts_refresh_secs: 900,
             summary_igd: vec![
                 "DeviceInfo.".into(),
                 "ManagementServer.".into(),

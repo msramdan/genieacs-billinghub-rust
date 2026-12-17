@@ -82,20 +82,27 @@ impl Settings {
 
     /// Fingerprint of the provisioning values; devices are re-provisioned when it changes.
     pub fn provision_hash(&self) -> String {
-        if self.cr_username.is_empty() && self.acs_url.is_empty() && self.periodic_inform_interval == 0 {
+        if self.cr_username.is_empty() && self.acs_url.is_empty() && self.periodic_inform_interval == 0 && self.cwmp_username.is_empty() {
             return String::new();
         }
         crate::util::md5_hex(&format!(
-            "{}|{}|{}|{}",
-            self.acs_url, self.cr_username, self.cr_password, self.periodic_inform_interval
+            "{}|{}|{}|{}|{}|{}",
+            self.acs_url, self.cr_username, self.cr_password, self.periodic_inform_interval, self.cwmp_username, self.cwmp_password
         ))
     }
 
-    /// (name, value, type) set on bootstrap / when provisioning values change.
-    pub fn provision_values(&self, root: &str) -> Vec<(String, String, String)> {
+    /// (name, value, type) set on bootstrap, when provisioning values change and once a day (like the
+    /// GenieACS `inform` provision: ACS URL, ACS username/password, connection-request credentials, periodic
+    /// inform). MikroTik gets no connection-request credentials (GenieACS skipped them too).
+    pub fn provision_values(&self, root: &str, mikrotik: bool) -> Vec<(String, String, String)> {
         let mut v = Vec::new();
         let ms = format!("{root}ManagementServer.");
-        if !self.cr_username.is_empty() {
+        if !self.cwmp_username.is_empty() {
+            // the credentials the CPE already authenticates with; re-set so a reset CPE gets them back
+            v.push((format!("{ms}Username"), self.cwmp_username.clone(), "xsd:string".into()));
+            v.push((format!("{ms}Password"), self.cwmp_password.clone(), "xsd:string".into()));
+        }
+        if !self.cr_username.is_empty() && !mikrotik {
             v.push((format!("{ms}ConnectionRequestUsername"), self.cr_username.clone(), "xsd:string".into()));
             v.push((format!("{ms}ConnectionRequestPassword"), self.cr_password.clone(), "xsd:string".into()));
         }
@@ -143,6 +150,6 @@ mod tests {
         let mut s = Settings::from_config(&Config::default());
         s.apply(&HashMap::from([("crUsername".to_string(), "x".to_string()), ("periodicInformInterval".into(), "300".into())]));
         assert_eq!(s.cr_username, "x");
-        assert_eq!(s.provision_values("Device.").len(), 4);
+        assert_eq!(s.provision_values("Device.", false).len(), 4);
     }
 }

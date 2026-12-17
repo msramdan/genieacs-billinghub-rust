@@ -267,17 +267,26 @@ async fn nbi_basic_auth_and_many_devices() {
 
     // gzip on request only; same JSON after decompressing
     let url = format!("http://{}/devices?projection=_id,InternetGatewayDevice.DeviceInfo", s.nbi);
-    let plain = client.get(&url).basic_auth("billing", Some("nbi-pass")).send().await.unwrap();
-    assert!(plain.headers().get("content-encoding").is_none());
-    let plain: Value = plain.json().await.unwrap();
-    let gz = client.get(&url).basic_auth("billing", Some("nbi-pass")).header("accept-encoding", "gzip").send().await.unwrap();
-    assert_eq!(gz.headers().get("content-encoding").unwrap(), "gzip");
-    assert_eq!(gz.headers().get("total").unwrap(), "25", "headers kept");
-    let raw = gz.bytes().await.unwrap();
-    let mut txt = String::new();
-    std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(&raw[..]), &mut txt).unwrap();
-    assert_eq!(serde_json::from_str::<Value>(&txt).unwrap(), plain);
-    assert!(raw.len() * 3 < txt.len(), "compressed {} vs {}", raw.len(), txt.len());
+    // devices keep informing in the background: retry until two reads see the same data
+    let mut same = false;
+    for _ in 0..5 {
+        let plain = client.get(&url).basic_auth("billing", Some("nbi-pass")).send().await.unwrap();
+        assert!(plain.headers().get("content-encoding").is_none());
+        let plain: Value = plain.json().await.unwrap();
+        let gz = client.get(&url).basic_auth("billing", Some("nbi-pass")).header("accept-encoding", "gzip").send().await.unwrap();
+        assert_eq!(gz.headers().get("content-encoding").unwrap(), "gzip");
+        assert_eq!(gz.headers().get("total").unwrap(), "25", "headers kept");
+        let raw = gz.bytes().await.unwrap();
+        let mut txt = String::new();
+        std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(&raw[..]), &mut txt).unwrap();
+        assert!(raw.len() * 3 < txt.len(), "compressed {} vs {}", raw.len(), txt.len());
+        if serde_json::from_str::<Value>(&txt).unwrap() == plain {
+            same = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    assert!(same, "gzip body equals the plain one");
 }
 
 async fn login(client: &reqwest::Client, ui: &str, user: &str, pass: &str) -> String {
@@ -619,8 +628,16 @@ async fn ont_families_virtual_parameters_like_genieacs() {
         cpes.push((prefix, cpe));
     }
     wait_for("all four discovered", 15, || async {
-        let v = nbi_get(&s, "/devices/?projection=_id,VirtualParameters.getdeviceuptime").await;
-        v.as_array().map(|a| a.len() == 4 && a.iter().all(|d| d["VirtualParameters"]["getdeviceuptime"]["_value"].is_string())).unwrap_or(false)
+        let v = nbi_get(&s, "/devices/?projection=_id,VirtualParameters.getdeviceuptime,VirtualParameters.RXPower,VirtualParameters.activedevices").await;
+        v.as_array()
+            .map(|a| {
+                a.len() == 4
+                    && a.iter().all(|d| {
+                        let vp = &d["VirtualParameters"];
+                        vp["getdeviceuptime"]["_value"].as_str().map(|u| u.contains("d ")).unwrap_or(false) && vp["RXPower"]["_value"] != json!("N/A") && vp["activedevices"]["_value"] != json!(0)
+                    })
+            })
+            .unwrap_or(false)
     })
     .await;
 
@@ -631,18 +648,40 @@ async fn ont_families_virtual_parameters_like_genieacs() {
     assert_eq!(vp(&epon, "RXPower"), json!("-23.97"), "EPON raw converted: {epon}");
     assert_eq!(vp(&g3, "RXPower"), json!("-14.01"), "G300L unit stripped: {g3}");
     assert_eq!(vp(&gm, "RXPower"), json!("-19.35"), "GM220 raw converted (GenieACS ceil to 0.01): {gm}");
-    assert_eq!(vp(&hw, "RXPower"), json!("-21.30"), "dBm kept: {hw}");
+    assert_eq!(vp(&hw, "RXPower"), json!("-21.3"), "dBm passed through as the CPE reports it: {hw}");
     assert_eq!(vp(&epon, "getponmode"), json!("EPON"));
     let t: i64 = vp(&epon, "gettemp").as_str().unwrap().parse().unwrap();
     assert!((38..=44).contains(&t), "temperature converted: {epon}");
     assert!(vp(&epon, "getdeviceuptime").as_str().unwrap().contains("d "), "uptime formatted: {epon}");
-    assert_eq!(vp(&epon, "activedevices"), json!(wifi_clients["EPON"]), "WiFi clients summed over all SSIDs: {epon}");
-    assert!(wifi_clients["EPON"] > 2, "SSID 1 and SSID 2 both counted");
+    // GenieACS activedevices/getSSID: SSID 1 when it is set and enabled
+    let _ = &wifi_clients;
+    assert_eq!(vp(&epon, "activedevices"), json!(1), "clients of the primary SSID: {epon}");
+    assert_eq!(vp(&epon, "getSSID"), json!("WIFI-EPON000000-2.4G"), "{epon}");
+    assert_eq!(vp(&epon, "SSID"), json!("WIFI-EPON000000-2.4G, WIFI-EPON000000-5G"), "{epon}");
+    assert_eq!(vp(&epon, "pppoeUsername"), json!("pel0000@isp"), "{epon}");
+    assert_eq!(vp(&epon, "pppoeIP"), json!("10.200.0.2"), "{epon}");
+    // ConnectionRequestURL host is 127.0.0.1 (dropped like GenieACS) -> the TR-069 WAN IP
+    assert_eq!(vp(&epon, "IPTR069"), json!("172.16.0.2"), "{epon}");
+    assert_eq!(vp(&epon, "getpppuptime"), json!(""), "{epon}");
+    assert_eq!(vp(&g3, "getponmode"), json!("Ethernet"), "no WANAccessType -> Ethernet like GenieACS: {g3}");
+    assert_eq!(vp(&g3, "gettemp"), json!("N/A"), "{g3}");
     for n in ["pppoeUsername", "pppoeIP", "getSerialNumber", "displayMac", "pppoeUsername2"] {
         assert!(vp(&epon, n).is_string(), "{n} present: {epon}");
     }
     let faults = nbi_get(&s, "/faults").await;
     assert!(faults.as_array().unwrap().is_empty(), "GM220 unreadable name gives no fault: {faults}");
+
+    // billing's `genieacs:setup-search` pushes JavaScript: accepted, built-in definition kept
+    let r = reqwest::Client::new()
+        .put(format!("http://{}/virtual_parameters/pppoeUsername", s.nbi))
+        .body("let ppp = declare(\"InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANPPPConnection.1.Username\", {value: 1});\nreturn \"-\";")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let q = enc(&json!({"VirtualParameters.pppoeUsername": "pel0000@isp"}));
+    let v = nbi_get(&s, &format!("/devices/?query={q}&projection=_id")).await;
+    assert_eq!(v.as_array().unwrap().len(), 1, "search by VP still works after the script push: {v}");
 
     // hourly refresh picks up a new optical reading
     let (_, epon_cpe) = cpes.iter().find(|(p, _)| *p == "EPON").unwrap();
@@ -654,4 +693,154 @@ async fn ont_families_virtual_parameters_like_genieacs() {
     let q = enc(&json!({"_id": id}));
     let v = &nbi_get(&s, &format!("/devices/?query={q}&projection=VirtualParameters.RXPower")).await[0];
     assert_eq!(vp(v, "RXPower"), json!("-18.04"), "RX power refreshed: {v}");
+}
+
+/// GenieACS `inform` provision parity: ACS credentials, connection-request credentials and periodic inform
+/// pushed on first contact (one rejected value does not block the others), not again the same day; live values
+/// and LAN hosts (new / gone) refreshed without a reboot.
+#[tokio::test]
+async fn provisioning_and_live_refresh_like_genieacs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(&dir);
+    c.cwmp_username = "acs-ont".into();
+    c.cwmp_password = "ont-pass-1".into();
+    c.live_refresh_secs = 1;
+    c.hosts_refresh_secs = 1;
+    let s = start(c).await.unwrap();
+    let acs = format!("http://{}/", s.cwmp);
+    const IGD: &str = "InternetGatewayDevice.";
+    let mut sim = SimCpe::new(0, "PRV", "http://127.0.0.1:1/cr", &acs);
+    sim.params.insert(format!("{IGD}ManagementServer.Username"), ("acs-ont".into(), "xsd:string".into(), true));
+    sim.params.insert(format!("{IGD}ManagementServer.Password"), ("ont-pass-1".into(), "xsd:string".into(), true));
+    // this ONT refuses to change its inform interval (9008): the rest must still be applied
+    sim.params.get_mut(&format!("{IGD}ManagementServer.PeriodicInformInterval")).unwrap().2 = false;
+    let cpe = Arc::new(Mutex::new(sim));
+    let client = billinghub_acs::sim::device_client();
+    let run = |ev: &'static str| {
+        let (cpe, client, acs) = (cpe.clone(), client.clone(), acs.clone());
+        async move { billinghub_acs::sim::run_session(&cpe, &client, &acs, &[ev.to_string()]).await }
+    };
+
+    // wrong ACS password: rejected
+    {
+        let mut bad = SimCpe::new(1, "PRV", "http://127.0.0.1:1/cr", &acs);
+        bad.params.insert(format!("{IGD}ManagementServer.Password"), ("salah".into(), "xsd:string".into(), true));
+        let bad = Arc::new(Mutex::new(bad));
+        assert!(billinghub_acs::sim::run_session(&bad, &client, &acs, &["0 BOOTSTRAP".to_string()]).await.is_err());
+    }
+
+    run("0 BOOTSTRAP").await.unwrap();
+    {
+        let c = cpe.lock().await;
+        for n in ["ManagementServer.Username", "ManagementServer.Password", "ManagementServer.ConnectionRequestUsername", "ManagementServer.ConnectionRequestPassword", "ManagementServer.PeriodicInformEnable"] {
+            assert!(c.spv_log.iter().any(|x| x.ends_with(n)), "{n} provisioned: {:?}", c.spv_log);
+        }
+        assert!(!c.spv_log.iter().any(|x| x.ends_with("PeriodicInformInterval")));
+        assert_eq!(c.cr_user, "acs-cr");
+    }
+    let faults = nbi_get(&s, "/faults").await;
+    assert!(faults.as_array().unwrap().is_empty(), "a refused provisioning value is not a fault: {faults}");
+
+    // same day: not provisioned again
+    let n = cpe.lock().await.spv_log.len();
+    run("2 PERIODIC").await.unwrap();
+    assert_eq!(cpe.lock().await.spv_log.len(), n, "provisioning runs once a day, not every inform");
+
+    // a phone joins, a laptop leaves, uptime moves on
+    {
+        let mut c = cpe.lock().await;
+        let h = format!("{IGD}LANDevice.1.Hosts.Host.");
+        c.params.retain(|k, _| !k.starts_with(&format!("{h}1.")));
+        for (f, v) in [("HostName", "tablet-baru"), ("IPAddress", "192.168.1.44"), ("MACAddress", "aa:bb:cc:00:00:44"), ("InterfaceType", "802.11"), ("Active", "1")] {
+            c.params.insert(format!("{h}9.{f}"), (v.into(), "xsd:string".into(), false));
+        }
+        c.params.get_mut(&format!("{IGD}DeviceInfo.UpTime")).unwrap().0 = "777777".into();
+    }
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    run("2 PERIODIC").await.unwrap();
+    let id = "00259E-EG8145V5-PRV000000";
+    let q = enc(&json!({"_id": id}));
+    let v = &nbi_get(&s, &format!("/devices/?query={q}&projection=InternetGatewayDevice.LANDevice.1.Hosts,InternetGatewayDevice.DeviceInfo.UpTime")).await[0];
+    let hosts = &v["InternetGatewayDevice"]["LANDevice"]["1"]["Hosts"]["Host"];
+    assert_eq!(hosts["9"]["HostName"]["_value"], json!("tablet-baru"), "new host found: {hosts}");
+    assert!(hosts.get("1").is_none(), "gone host removed: {hosts}");
+    assert_eq!(v["InternetGatewayDevice"]["DeviceInfo"]["UpTime"]["_value"], json!(777777), "{v}");
+    let faults = nbi_get(&s, "/faults").await;
+    assert!(faults.as_array().unwrap().is_empty(), "{faults}");
+}
+
+/// The exact NBI calls the billing app makes (GenieacsService.php): keyword search over ids, tags, virtual
+/// and raw parameters, online filter, two-key sort with paging, fault listing / deleting by "<device>:task_<id>".
+#[tokio::test]
+async fn billing_app_queries_like_genieacs() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = start(cfg(&dir)).await.unwrap();
+    let acs = format!("http://{}/", s.cwmp);
+    let client = billinghub_acs::sim::device_client();
+    let mut ids = Vec::new();
+    for i in 0..4usize {
+        let sim = Arc::new(Mutex::new(SimCpe::new(i, "BIL", "http://127.0.0.1:1/cr", &acs)));
+        billinghub_acs::sim::run_session(&sim, &client, &acs, &["0 BOOTSTRAP".to_string()]).await.unwrap();
+        let c = sim.lock().await;
+        ids.push(format!("{}-{}-{}", c.oui, c.product_class, c.serial));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let nbi = format!("http://{}", s.nbi);
+    let http = reqwest::Client::new();
+    http.post(format!("{nbi}/devices/{}/tags/Pelanggan-VIP", ids[2])).send().await.unwrap();
+
+    let search = |kw: &str| {
+        let safe = regex::escape(kw);
+        let re = json!({"$regex": safe, "$options": "i"});
+        let mut or = vec![json!({"_id": re}), json!({"_tags": re}), json!({"VirtualParameters.pppoeUsername": re}), json!({"VirtualParameters.SSID": re}), json!({"VirtualParameters.pppoeIP": re}), json!({"_ip": re}), json!({"VirtualParameters.getSerialNumber": re})];
+        for p in ["InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANPPPConnection.1.Username", "InternetGatewayDevice.DeviceInfo.SerialNumber"] {
+            or.push(json!({p: re}));
+        }
+        json!({"$or": or})
+    };
+    // as PHP json_encode sends it: key order kept (json! would sort the keys)
+    let sort_raw = r#"{"_lastInform":-1,"_id":1}"#;
+    let get = |q: Value, extra: &str| {
+        let url = format!("/devices/?query={}&projection=_id,_tags,_ip,VirtualParameters&sort={}{extra}", enc(&q), urlencoding_path(sort_raw));
+        let s = &s;
+        async move { nbi_get(s, &url).await }
+    };
+    let ids_of = |v: &Value| v.as_array().unwrap().iter().map(|d| d["_id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+
+    assert_eq!(ids_of(&get(search("pel0001@"), "").await), vec![ids[1].clone()], "PPPoE username");
+    assert_eq!(ids_of(&get(search("vip"), "").await), vec![ids[2].clone()], "tag, any element, case-insensitive");
+    assert_eq!(ids_of(&get(search("BIL000003"), "").await), vec![ids[3].clone()], "serial");
+    assert_eq!(get(search("127.0.0.1"), "").await.as_array().unwrap().len(), 4, "_ip");
+    assert_eq!(ids_of(&get(search("WIFI-BIL000000"), "").await), vec![ids[0].clone()], "SSID virtual parameter");
+    // newest inform first, paged
+    let all = ids_of(&get(json!({}), "").await);
+    assert_eq!(all, ids.iter().rev().cloned().collect::<Vec<_>>(), "sorted by _lastInform desc");
+    assert_eq!(ids_of(&get(json!({}), "&limit=2&skip=1").await), all[1..3].to_vec());
+    // online filter (ISO date) and $in
+    let since = billinghub_acs::util::iso(billinghub_acs::util::now_ms() - 5 * 60_000);
+    assert_eq!(get(json!({"_lastInform": {"$gt": since}}), "").await.as_array().unwrap().len(), 4);
+    assert_eq!(get(json!({"_lastInform": {"$lt": since}}), "").await.as_array().unwrap().len(), 0);
+    assert_eq!(get(json!({"_id": {"$in": [ids[0], ids[3]]}}), "").await.as_array().unwrap().len(), 2);
+
+    // a task the CPE rejects: fault "<device>:task_<id>", deleted the way billing does
+    let r = http
+        .post(format!("{nbi}/devices/{}/tasks", ids[0]))
+        .body(json!({"name": "setParameterValues", "parameterValues": [["InternetGatewayDevice.DeviceInfo.SerialNumber", "x", "xsd:string"]]}).to_string())
+        .send()
+        .await
+        .unwrap();
+    let tid = r.json::<Value>().await.unwrap()["_id"].as_str().unwrap().to_string();
+    let sim = Arc::new(Mutex::new(SimCpe::new(0, "BIL", "http://127.0.0.1:1/cr", &acs)));
+    billinghub_acs::sim::run_session(&sim, &client, &acs, &["2 PERIODIC".to_string()]).await.unwrap();
+    let f = nbi_get(&s, &format!("/faults/?query={}", enc(&json!({"device": ids[0]})))).await;
+    let fid = format!("{}:task_{tid}", ids[0]);
+    assert_eq!(f[0]["_id"], json!(fid), "{f}");
+    assert_eq!(f[0]["channel"], json!(format!("task_{tid}")));
+    let r = http.delete(format!("{nbi}/faults/{}", urlencoding_path(&fid))).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(nbi_get(&s, "/faults").await.as_array().unwrap().is_empty());
+}
+
+fn urlencoding_path(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }

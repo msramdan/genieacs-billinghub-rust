@@ -32,6 +32,8 @@ pub struct SimCpe {
     pub msg: u64,
     /// Names listed by GetParameterNames but refused by GetParameterValues (9005), like some GM220-S ONTs.
     pub unreadable: std::collections::BTreeSet<String>,
+    /// Names set by SetParameterValues, in order (for tests).
+    pub spv_log: Vec<String>,
 }
 
 impl SimCpe {
@@ -55,6 +57,7 @@ impl SimCpe {
             pending_boot: false,
             msg: 0,
             unreadable: Default::default(),
+            spv_log: Vec::new(),
         };
         let s = |c: &mut SimCpe, p: &str, v: &str, t: &str, w: bool| {
             c.params.insert(format!("{ROOT}{p}"), (v.to_string(), format!("xsd:{t}"), w));
@@ -291,6 +294,7 @@ impl SimCpe {
                     }
                 }
                 for (n, v) in sets {
+                    self.spv_log.push(n.clone());
                     if n.ends_with("ManagementServer.ConnectionRequestUsername") {
                         self.cr_user = v.clone();
                     }
@@ -399,8 +403,18 @@ pub fn device_client() -> reqwest::Client {
 /// `client` should be the device's own client (see `device_client`): like a real CPE the whole session then runs
 /// over one keep-alive TCP connection, which ACSs that bind a session to the socket (GenieACS) rely on.
 pub async fn run_session(cpe: &Arc<Mutex<SimCpe>>, client: &reqwest::Client, acs: &str, events: &[String]) -> anyhow::Result<u32> {
-    let inform = cpe.lock().await.inform_xml(events);
-    let r = client.post(acs).header(header::CONTENT_TYPE, "text/xml").body(inform).send().await?;
+    let (inform, auth) = {
+        let mut c = cpe.lock().await;
+        let get = |k: &str| c.params.iter().find(|(p, _)| p.ends_with(k)).map(|(_, v)| v.0.clone()).unwrap_or_default();
+        // like a real CPE: ManagementServer.Username / Password as HTTP Basic credentials when a password is set
+        let (u, p) = (get("ManagementServer.Username"), get("ManagementServer.Password"));
+        (c.inform_xml(events), (!p.is_empty()).then_some((u, p)))
+    };
+    let with_auth = |r: reqwest::RequestBuilder| match &auth {
+        Some((u, p)) => r.basic_auth(u, Some(p)),
+        None => r,
+    };
+    let r = with_auth(client.post(acs).header(header::CONTENT_TYPE, "text/xml").body(inform)).send().await?;
     if !r.status().is_success() {
         anyhow::bail!("Inform rejected: HTTP {}", r.status());
     }
@@ -414,7 +428,7 @@ pub async fn run_session(cpe: &Arc<Mutex<SimCpe>>, client: &reqwest::Client, acs
     let mut body = String::new();
     let mut n = 0u32;
     loop {
-        let mut req = client.post(acs).header(header::CONTENT_TYPE, "text/xml").body(body.clone());
+        let mut req = with_auth(client.post(acs).header(header::CONTENT_TYPE, "text/xml").body(body.clone()));
         if let Some(c) = &cookie {
             req = req.header(header::COOKIE, c);
         }

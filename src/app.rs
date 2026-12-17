@@ -26,6 +26,9 @@ pub struct App {
     pub settings: RwLock<Settings>,
     pub http: reqwest::Client,
     pub started: Instant,
+    /// device id -> (last live refresh, last hosts discovery), ms. In memory: after a restart every device
+    /// is refreshed once at its next inform.
+    pub refresh_marks: Mutex<HashMap<String, (i64, i64)>>,
 }
 
 impl App {
@@ -51,6 +54,7 @@ impl App {
             settings: RwLock::new(settings),
             http,
             started: Instant::now(),
+            refresh_marks: Mutex::new(HashMap::new()),
         });
         crate::rules::seed_defaults(&app);
         Ok(app)

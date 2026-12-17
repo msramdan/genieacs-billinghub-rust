@@ -1658,7 +1658,7 @@ async function loadRules() {
     <div class="mono" style="font-size:11.5px">${p.actions.map(a => `${a.type === "value" ? "set" : a.type} ${esc(a.name)}${a.type === "value" ? " = " + (/pass/i.test(a.name) ? "••••" : esc(a.value)) : ""}`).join("<br>")}</div></div>`).join("")
     || `<div class="empty" style="grid-column:1/-1;padding:30px"><b>Belum ada preset</b>Contoh: set periodic inform 300 detik untuk tag <span class="mono">pelanggan-baru</span> saat bootstrap, atau tag otomatis ONT model tertentu.</div>`;
 }
-const VP_FORMATS = [["", "Tanpa konversi (nilai apa adanya)"], ["dbm", "dBm — redaman optik (nilai mentah 0,1 µW diubah)"], ["temp", "Suhu °C — nilai mentah transceiver diubah"], ["duration", "Durasi — detik jadi 1d 02:03:04"], ["ponmode", "Mode PON — GPON / EPON / Ethernet"], ["serial", "Serial — kode vendor hex jadi teks"], ["sum", "Jumlah — total semua nilai yang cocok"]];
+const VP_FORMATS = [["", "Tanpa konversi (nilai apa adanya)"], ["dbm", "dBm — redaman optik (nilai mentah 0,1 µW diubah)"], ["temp", "Suhu °C — nilai mentah transceiver diubah"], ["duration", "Durasi — detik jadi 1d 02:03:04"], ["ponmode", "Mode PON — GPON / EPON / Ethernet"], ["serial", "Serial — kode vendor hex jadi teks"], ["urlhost", "Host dari URL (ConnectionRequestURL → IP)"], ["sum", "Jumlah — total semua nilai yang cocok"], ["wlanSsid", "SSID utama (slot 1, atau slot aktif klien terbanyak)"], ["wlanClients", "Jumlah klien SSID utama"], ["wlanSsidList", "Semua SSID aktif, dipisah koma"]];
 function vpForm(v) {
   return formDialog({ title: v ? `Ubah ${v.name}` : "Parameter virtual baru", large: true, html: `
     <div class="fgrid"><label class="field"><span class="label">Nama</span><input class="input mono" name="name" value="${esc(v ? v.name : "")}" ${v ? "readonly" : ""} required placeholder="mis. ponMac"></label>
@@ -1666,11 +1666,18 @@ function vpForm(v) {
     <label class="field"><span class="label">Path baca · satu per baris, urut prioritas</span><textarea class="input mono" name="read" rows="5" required placeholder="InternetGatewayDevice.WANDevice.*.WANConnectionDevice.*.WANPPPConnection.*.Username">${esc(v ? v.read.join("\n") : "")}</textarea><small><span class="mono">*</span> = satu segmen apa saja. Nilai pertama yang tidak kosong dipakai.</small></label>
     <label class="field"><span class="label">Path tulis · kosong = hanya-baca</span><textarea class="input mono" name="write" rows="3">${esc(v ? v.write.join("\n") : "")}</textarea><small>Saat billing set VirtualParameters.${esc(v ? v.name : "x")}, semua parameter yang cocok diubah.</small></label>
     <div class="fgrid"><label class="field"><span class="label">Abaikan nilai</span><input class="input mono" name="ignore" value="${esc(v ? v.ignore.join(", ") : "")}" placeholder="0.0.0.0, (hidden)"></label>
-    <label class="field" style="grid-column:span 2"><span class="label">Konversi nilai</span><select class="input" name="format">${VP_FORMATS.map(([k, l]) => `<option value="${k}" ${(v && v.format || "") === k ? "selected" : ""}>${esc(l)}</option>`).join("")}</select></label></div>`,
+    <label class="field" style="grid-column:span 2"><span class="label">Konversi nilai</span><select class="input" name="format">${VP_FORMATS.map(([k, l]) => `<option value="${k}" ${(v && v.format || "") === k ? "selected" : ""}>${esc(l)}</option>`).join("")}</select></label></div>
+    <div class="fgrid"><label class="field"><span class="label">Nilai jika tidak ada</span><input class="input mono" name="dflt" value="${esc(v && v.default != null ? String(v.default) : "")}" placeholder="kosong"></label>
+    <label class="field" style="grid-column:span 2" title="Lewati slot yang ConnectionType-nya PPPoE_Bridged / IP_Bridged"><span class="label">WAN bridge</span><label class="chip" style="cursor:pointer"><input type="checkbox" name="skipBridged" ${v && v.skipBridged ? "checked" : ""}> Lewati WAN bridge</label></label></div>`,
     submit: async f => {
       const lines = s => s.split("\n").map(x => x.trim()).filter(Boolean);
       const name = f.name.value.trim(); if (!name) throw new Error("Nama wajib diisi");
-      await api("/vparams/" + encodeURIComponent(name), { method: "PUT", body: { description: f.description.value.trim(), read: lines(f.read.value), write: lines(f.write.value), ignore: f.ignore.value.split(",").map(x => x.trim()).filter(Boolean), format: f.format.value } });
+      // keep fields this form does not show (per-merk `cases`, `ignoreFrom`)
+      const keep = {}; if (v) for (const k of ["cases", "ignoreFrom"]) if (v[k] != null) keep[k] = v[k];
+      const d = f.dflt.value.trim();
+      // empty = "" (GenieACS scripts always return a value); a number default stays a number
+      const dflt = v && typeof v.default === "number" && String(v.default) === d ? v.default : d;
+      await api("/vparams/" + encodeURIComponent(name), { method: "PUT", body: { ...keep, description: f.description.value.trim(), read: lines(f.read.value), write: lines(f.write.value), ignore: f.ignore.value.split(",").map(x => x.trim()).filter(Boolean), format: f.format.value, skipBridged: f.skipBridged.checked, default: dflt } });
       toast("Parameter virtual disimpan", name); loadRules();
     } });
 }

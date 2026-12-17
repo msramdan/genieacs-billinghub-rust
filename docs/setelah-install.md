@@ -108,7 +108,7 @@ Aplikasi billing yang mendukung **GenieACS** bisa langsung dipakai.
 4. Uji dari billing, misalnya cek status atau ganti SSID satu pelanggan.
 
 Nama **VirtualParameters** sudah sama dengan GenieACS BillingHub, sehingga billing tidak perlu diubah:
-`pppoeUsername`, `pppoePassword`, `getSSID`, `WlanPassword`, `activedevices`, `IPTR069`, `pppoeMac`, `MacAddress`, `RXPower`, `superAdmin`.
+`pppoeUsername`, `pppoeUsername2`, `pppoePassword`, `pppoeIP`, `pppoeMac`, `IPTR069`, `getSSID`, `SSID`, `WlanPassword`, `activedevices`, `MacAddress`, `displayMac`, `PonMac`, `RXPower`, `gettemp`, `getponmode`, `getdeviceuptime`, `getpppuptime`, `getSerialNumber`, `superAdmin`, `superPassword`, `userAdmin`, `userPassword`.
 Daftar ini bisa dilihat dan diubah di menu **Preset & parameter virtual**.
 
 > 🔒 **Keamanan NBI:** siapa pun yang bisa mengakses port 7557 dapat mengontrol ONT.

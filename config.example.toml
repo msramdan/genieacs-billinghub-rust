@@ -29,6 +29,8 @@ periodic_inform_interval = 0    # seconds, 0 = leave device default
 
 refresh_on_bootstrap = true     # full parameter discovery on first contact
 summary_refresh_secs = 3600     # re-read DeviceInfo/WAN/WLAN/Hosts at most hourly
+live_refresh_secs = 180         # RX power, temperature, uptime, WAN IP, WiFi clients, LAN hosts (0 = off)
+hosts_refresh_secs = 900        # look for new / gone LAN hosts and WiFi clients (0 = off)
 session_timeout_secs = 30
 cr_timeout_ms = 5000
 task_wait_ms = 3000
