@@ -76,26 +76,65 @@ if [ -f /etc/nginx/.htpasswd-nbi ] && command -v openssl >/dev/null 2>&1; then
   unset P_RAW
 fi
 
-L2TP=0
+# L2TP Summon -> daftar router ACS Rust. Router & password dari chap-secrets; subnet dari hook route lama
+# (format "case PEERNAME" untuk banyak router) atau dari l2tp-summon.env (satu router).
+L2TP=0; R_LINES=(); R_NAMES=""; OTHER_CHAP=""
+HOOK_OLD=/etc/ppp/ip-up.d/billinghub-modem-routes
+ip2int() { local a b c d; IFS=. read -r a b c d <<<"$1"; echo $(( (10#$a << 24) | (10#$b << 16) | (10#$c << 8) | 10#$d )); }
+crange() { local ip="${1%/*}" p=32 m i; [[ "$1" == */* ]] && p="${1#*/}"; m=$(( (0xFFFFFFFF << (32 - 10#$p)) & 0xFFFFFFFF )); i=$(ip2int "$ip"); echo "$(( i & m )) $(( (i & m) | (~m & 0xFFFFFFFF) ))"; }
+coverlap() { local a1 a2 b1 b2; read -r a1 a2 <<<"$(crange "$1")"; read -r b1 b2 <<<"$(crange "$2")"; (( a1 <= b2 && b1 <= a2 )); }
+subs_ok() { local s; [ -n "$1" ] || return 1; for s in ${1//,/ }; do [[ "$s" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?$ ]] || return 1; done; }
 if [ -f "$L2ENV" ]; then
   l2v() { sed -n "s/^$1=//p" "$L2ENV" | head -1 | tr -d '\r"'"'"; }
-  L2_USER="$(l2v BH_L2TP_USER)"; L2_PASS="$(l2v BH_L2TP_PASS)"; L2_SUBS="$(l2v BH_MODEM_SUBNETS | tr -d ' ')"
+  L2_USER="$(l2v BH_L2TP_USER)"; L2_SUBS="$(l2v BH_MODEM_SUBNETS | tr -d ' ')"
   L2_NET="$(l2v BH_L2TP_LOCAL_IP | sed -n 's/^\([0-9]*\.[0-9]*\.[0-9]*\)\.[0-9]*$/\1/p')"
-  if [[ "$L2_USER" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$ ]] && [[ "$L2_PASS" =~ ^[A-Za-z0-9]{8,64}$ ]] && [ -n "$L2_SUBS" ] && [ -n "$L2_NET" ]; then
+  declare -A CASE_SUB=(); CASE_DEF=""; HAS_CASE=0
+  if [ -f "$HOOK_OLD" ] && grep -q 'case' "$HOOK_OLD"; then
+    HAS_CASE=1
+    while IFS=$'\t' read -r n s; do
+      s="$(printf '%s' "$s" | tr -d ' ')"
+      if [ "$n" = '*' ]; then CASE_DEF="$s"; else CASE_SUB[$n]="$s"; fi
+    done < <(sed -nE 's/^[[:space:]]*([A-Za-z0-9_.*-]+)\)[[:space:]]*SUBNETS="([^"]*)".*/\1\t\2/p' "$HOOK_OLD")
+  fi
+  # kandidat: router yang disebut eksplisit di hook dulu, lalu sisanya (subnet default / env)
+  mapfile -t CHAP < <(awk '!/^#/ && NF>=3 {gsub(/"/,"",$1); gsub(/"/,"",$3); print $1, $3}' /etc/ppp/chap-secrets 2>/dev/null)
+  ORDERED=()
+  for ln in "${CHAP[@]+"${CHAP[@]}"}"; do n="${ln%% *}"; [ -n "${CASE_SUB[$n]+x}" ] && ORDERED+=("$ln"); done
+  for ln in "${CHAP[@]+"${CHAP[@]}"}"; do n="${ln%% *}"; [ -z "${CASE_SUB[$n]+x}" ] && ORDERED+=("$ln"); done
+  CHOSEN_SUBS=""; BAD=0
+  for ln in "${ORDERED[@]+"${ORDERED[@]}"}"; do
+    n="${ln%% *}"; pw="${ln#* }"
+    if [ -n "${CASE_SUB[$n]+x}" ]; then s="${CASE_SUB[$n]}"
+    elif [ "$HAS_CASE" = 1 ]; then s="$CASE_DEF"
+    elif [ "$n" = "$L2_USER" ]; then s="$L2_SUBS"
+    else OTHER_CHAP="$OTHER_CHAP $n"; continue; fi
+    if [ -z "$s" ]; then OTHER_CHAP="$OTHER_CHAP $n(tanpa-subnet)"; continue; fi
+    if ! [[ "$n" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$ ]] || ! [[ "$pw" =~ ^[A-Za-z0-9]{8,64}$ ]] || ! subs_ok "$s"; then
+      warn "router L2TP '$n': nama/password/subnet tidak standar"; BAD=1; continue
+    fi
+    clash=""
+    for a in ${s//,/ }; do for b in ${CHOSEN_SUBS//,/ }; do coverlap "$a" "$b" && clash="$a"; done; done
+    if [ -n "$clash" ]; then OTHER_CHAP="$OTHER_CHAP $n(subnet-bentrok-$clash)"; continue; fi
+    R_LINES+=("router $n $pw $s dari GenieACS"); R_NAMES="$R_NAMES $n"; CHOSEN_SUBS="${CHOSEN_SUBS:+$CHOSEN_SUBS,}$s"
+  done
+  if [ "$BAD" = 0 ] && [ "${#R_LINES[@]}" -gt 0 ] && [ -n "$L2_NET" ]; then
     L2TP=1
   else
-    warn "L2TP Summon ada tapi formatnya tidak standar (nama/password/subnet) — L2TP lama DIBIARKAN, pindahkan manual lewat menu VPN L2TP"
+    warn "L2TP Summon tidak bisa dipindah otomatis — L2TP lama DIBIARKAN, pindahkan manual lewat menu VPN L2TP"
+    R_LINES=(); R_NAMES=""
   fi
 fi
-OTHER_CHAP="$(awk '!/^#/ && NF>=3 {gsub(/"/,"",$1); print $1}' /etc/ppp/chap-secrets 2>/dev/null | grep -vx "${L2_USER:-}" | tr '\n' ' ' || true)"
 
 echo
 say "GenieACS di server ini:"
 echo "   device: $NDEV (bertag: $NTAG)   user web: $NUSERS"
 echo "   ACS URL: $URL_RAW   periodic inform: ${INTERVAL:-?} detik   user CWMP/CR: $USER_J"
-[ "$L2TP" = 1 ] && echo "   L2TP Summon: router $L2_USER, tunnel $L2_NET.1, subnet $L2_SUBS"
+if [ "$L2TP" = 1 ]; then
+  echo "   L2TP Summon: tunnel $L2_NET.1, router:"
+  for r in "${R_LINES[@]}"; do set -- $r; echo "     - $2  subnet $4"; done
+fi
 [ -n "$EXTRA_PROV" ] && warn "provision tambahan (TIDAK ikut, ACS Rust punya versi bawaannya): $EXTRA_PROV"
-[ -n "$OTHER_CHAP" ] && warn "user L2TP lain di chap-secrets dibiarkan apa adanya (tetap bisa konek): $OTHER_CHAP"
+[ -n "$OTHER_CHAP" ] && warn "user L2TP yang TIDAK dipindah (baris chap-secrets dibiarkan, tanpa route):$OTHER_CHAP"
 echo
 DRY="${BH_DRY_RUN:-}"
 if [ "${BH_YES:-}" != 1 ] && [ "$DRY" != 1 ]; then
@@ -226,16 +265,16 @@ fi
 cat "$BK/import.log"
 
 if [ "$L2TP" = 1 ]; then
-  say "pindahkan L2TP Summon ($L2_USER) ke menu VPN L2TP ..."
+  say "pindahkan L2TP Summon ($R_NAMES ) ke menu VPN L2TP ..."
   install -d -o bhacs -g bhacs -m 750 "$(dirname "$L2TP_STATE")"
   {
     echo "# BillingHub ACS · L2TP Summon. Dikelola dari dashboard (menu VPN L2TP) atau billinghub-l2tp."
     echo "rev=1"; echo "connect="; echo "net=$L2_NET"
-    echo "router $L2_USER $L2_PASS $L2_SUBS dari GenieACS"
+    for r in "${R_LINES[@]}"; do echo "$r"; done
   } > "$L2TP_STATE"
   chown bhacs:bhacs "$L2TP_STATE"; chmod 600 "$L2TP_STATE"
   # baris chap lama & hook route lama diganti blok/hook milik ACS Rust (hook lain, mis. rute custom, tidak disentuh)
-  sed -i "/^\"\{0,1\}$L2_USER\"\{0,1\}[[:space:]]/d" /etc/ppp/chap-secrets
+  for n in $R_NAMES; do sed -i "/^\"\{0,1\}$n\"\{0,1\}[[:space:]]/d" /etc/ppp/chap-secrets; done
   rm -f /etc/ppp/ip-up.d/billinghub-modem-routes /etc/ppp/ip-down.d/billinghub-modem-routes
 fi
 
