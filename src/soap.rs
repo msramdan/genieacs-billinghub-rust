@@ -93,6 +93,15 @@ pub fn parse(body: &str) -> anyhow::Result<Envelope> {
     if body.trim().is_empty() {
         return Ok(Envelope { id: None, ns: DEFAULT_NS.into(), msg: CpeMsg::Empty });
     }
+    // Some ONTs put raw control characters (e.g. \u{1} in a LAN host name) into their XML. They are not
+    // allowed in XML 1.0 and the parser rejects the whole message; GenieACS accepted it, so drop them.
+    let cleaned: String;
+    let body = if body.chars().any(|c| (c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r')) {
+        cleaned = body.chars().filter(|&c| (c as u32) >= 0x20 || matches!(c, '\t' | '\n' | '\r')).collect();
+        cleaned.as_str()
+    } else {
+        body
+    };
     let opts = ParsingOptions { allow_dtd: true, ..Default::default() };
     let doc = Document::parse_with_options(body, opts)?;
     let root = doc.root_element();
@@ -310,6 +319,14 @@ mod tests {
 <ParameterList><ParameterValueStruct><Name>InternetGatewayDevice.DeviceInfo.SoftwareVersion</Name><Value xsi:type="xsd:string">V5R020</Value></ParameterValueStruct>
 <ParameterValueStruct><Name>InternetGatewayDevice.ManagementServer.ConnectionRequestURL</Name><Value xsi:type="xsd:string">http://10.0.0.5:7547/cr</Value></ParameterValueStruct></ParameterList>
 </cwmp:Inform></SOAP-ENV:Body></SOAP-ENV:Envelope>"#;
+
+    #[test]
+    fn tolerates_control_characters() {
+        let dirty = INFORM.replace("<Manufacturer>", "<Manufacturer>\u{1}");
+        let e = parse(&dirty).unwrap();
+        let CpeMsg::Inform(i) = e.msg else { panic!() };
+        assert_eq!(i.oui, "00259E");
+    }
 
     #[test]
     fn parses_inform() {
