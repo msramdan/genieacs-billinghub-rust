@@ -1672,8 +1672,8 @@ function vpForm(v) {
     submit: async f => {
       const lines = s => s.split("\n").map(x => x.trim()).filter(Boolean);
       const name = f.name.value.trim(); if (!name) throw new Error("Nama wajib diisi");
-      // keep fields this form does not show (per-merk `cases`, `ignoreFrom`)
-      const keep = {}; if (v) for (const k of ["cases", "ignoreFrom"]) if (v[k] != null) keep[k] = v[k];
+      // keep fields this form does not show (per-merk `cases`, `ignoreFrom`, `minLen`)
+      const keep = {}; if (v) for (const k of ["cases", "ignoreFrom", "minLen"]) if (v[k] != null) keep[k] = v[k];
       const d = f.dflt.value.trim();
       // empty = "" (GenieACS scripts always return a value); a number default stays a number
       const dflt = v && typeof v.default === "number" && String(v.default) === d ? v.default : d;

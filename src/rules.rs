@@ -47,6 +47,10 @@ pub struct VDef {
     /// `ignore` applies only to read candidates from this index on (0 = all).
     #[serde(skip_serializing_if = "is_zero")]
     pub ignore_from: usize,
+    /// Values shorter than this many characters are treated as empty (0 = no limit), e.g. 8 for WiFi
+    /// passwords, so a vendor field holding "128" is not shown as the password.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub min_len: usize,
     /// Skip a candidate whose sibling `ConnectionType` is bridged (PPPoE_Bridged / IP_Bridged / bridge).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub skip_bridged: bool,
@@ -232,7 +236,7 @@ fn vp_lookup(def: &VDef, rows: &Rows) -> Option<(String, String, i64)> {
         for (p, v, t, ts) in hits {
             let Some(v) = v else { continue };
             let v = v.trim();
-            if v.is_empty() || (i >= def.ignore_from && def.ignore.iter().any(|x| x.eq_ignore_ascii_case(v))) {
+            if v.is_empty() || v.chars().count() < def.min_len || (i >= def.ignore_from && def.ignore.iter().any(|x| x.eq_ignore_ascii_case(v))) {
                 continue;
             }
             if def.skip_bridged && bridged(rows, p) {
@@ -718,7 +722,7 @@ fn vx(desc: &str, read: &[&str], write: &[&str], extra: Value) -> Value {
 }
 
 /// Bump when `default_vparams` changes; existing installs pick the change up once (see `upgrade_defaults`).
-const VP_DEFAULTS_REV: u32 = 3;
+const VP_DEFAULTS_REV: u32 = 4;
 
 const IGD: &str = "InternetGatewayDevice.";
 const WCD: &str = "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.";
@@ -761,13 +765,17 @@ pub fn default_vparams() -> Vec<(&'static str, Value)> {
     tr069.push("Device.IP.Interface.1.IPv4Address.1.IPAddress".into());
     tr069.extend(ppp_ip.iter().cloned());
     // pppoeMac.js / displayMac.js / MacAddress.js / PonMac
-    let ppp_mac = w(&["3.WANPPPConnection.1", "2.WANPPPConnection.1", "4.WANPPPConnection.1", "1.WANPPPConnection.2", "1.WANPPPConnection.1"], "MACAddress");
+    // after the script's slots (unchanged order): the PPPoE WAN in any other slot, e.g. WCD 5 on HSAirPo XPW300
+    let mut ppp_mac = w(&["3.WANPPPConnection.1", "2.WANPPPConnection.1", "4.WANPPPConnection.1", "1.WANPPPConnection.2", "1.WANPPPConnection.1"], "MACAddress");
+    ppp_mac.push(any_ppp("MACAddress"));
     let mut disp_mac = w(&["3.WANPPPConnection.1", "2.WANPPPConnection.1", "4.WANPPPConnection.1", "1.WANPPPConnection.2"], "MACAddress");
     disp_mac.extend(igd(&["LANDevice.1.LANHostConfigManagement.MACAddress", "DeviceInfo.X_CU_SerialNumber"]));
+    disp_mac.push(any_ppp("MACAddress"));
     let mut mac = igd(&["LANDevice.1.LANHostConfigManagement.MACAddress"]);
     mac.extend(w(&["1.WANPPPConnection.1", "1.WANPPPConnection.2"], "MACAddress"));
     mac.extend(igd(&["DeviceInfo.X_CU_SerialNumber"]));
     mac.extend(["Device.Ethernet.Interface.1.MACAddress".to_string(), "Device.DeviceInfo.SerialNumber".to_string()]);
+    mac.push(any_ppp("MACAddress"));
     let pon_mac = igd(&["DeviceInfo.X_CU_SerialNumber", "LANDevice.1.LANHostConfigManagement.MACAddress"]);
     // WlanPassword.js: wildcard order, then per slot incl. CT-COM / ZTE fields
     let mut wpa: Vec<String> = vec![format!("{WLAN}*.PreSharedKey.1.KeyPassphrase"), format!("{WLAN}*.KeyPassphrase"), format!("{WLAN}*.PreSharedKey.1.PreSharedKey"), "Device.WiFi.AccessPoint.*.Security.KeyPassphrase".into(), "Device.WiFi.AccessPoint.*.Security.PreSharedKey".into()];
@@ -824,7 +832,7 @@ pub fn default_vparams() -> Vec<(&'static str, Value)> {
         ("getSSID", vx("SSID utama (slot 1, atau slot aktif dengan klien terbanyak)", &refs(&wlan_rows), &[&format!("{WLAN}1.SSID"), "Device.WiFi.SSID.1.SSID"], json!({"format": "wlanSsid", "default": ""}))),
         ("SSID", vx("Semua SSID aktif", &refs(&wlan_rows), &[], json!({"format": "wlanSsidList", "default": "Unknown"}))),
         ("activedevices", vx("Jumlah klien WiFi di SSID utama", &refs(&wlan_rows), &[], json!({"format": "wlanClients", "default": 0}))),
-        ("WlanPassword", vx("Password WiFi", &refs(&wpa), &refs(&wpa_w), json!({"ignore": ["(write-only)", "(hidden)", "blank"], "default": ""}))),
+        ("WlanPassword", vx("Password WiFi", &refs(&wpa), &refs(&wpa_w), json!({"ignore": ["(write-only)", "(hidden)", "blank"], "minLen": 8, "default": ""}))),
         ("RXPower", vx("Redaman optik (dBm)", &refs(&rx), &[], json!({"format": "dbm", "default": "N/A"}))),
         ("gettemp", vx("Suhu modul optik (°C)", &refs(&temp), &[], json!({"format": "temp", "default": "N/A"}))),
         ("getponmode", vx("Mode PON (GPON / EPON / Ethernet)", &["InternetGatewayDevice.WANDevice.*.WANCommonInterfaceConfig.WANAccessType"], &[], json!({"format": "ponmode", "default": "Ethernet", "cases": [{"when": {"DeviceID.Manufacturer": "RAISECOM"}, "value": "GPON"}]}))),
@@ -1199,6 +1207,23 @@ mod tests {
         app.db.delete_rule("vparam", "gettemp");
         upgrade_defaults(&app);
         assert!(!app.db.list_rules("vparam").iter().any(|(n, _)| n == "gettemp"), "not re-added on every start");
+        // rev 3 -> 4: the rev-3 MAC / WiFi password definitions (no WCD-5 fallback, no minLen) get upgraded
+        let cur: HashMap<&str, Value> = default_vparams().into_iter().collect();
+        for n in ["pppoeMac", "displayMac", "MacAddress", "WlanPassword"] {
+            let mut old = cur[n].clone();
+            if n == "WlanPassword" {
+                old.as_object_mut().unwrap().remove("minLen");
+            } else {
+                old["read"].as_array_mut().unwrap().pop();
+            }
+            app.db.put_rule("vparam", n, &old);
+        }
+        app.db.set_setting("vparamDefaultsRev", "3");
+        upgrade_defaults(&app);
+        let all: HashMap<String, Value> = app.db.list_rules("vparam").into_iter().collect();
+        for n in ["pppoeMac", "displayMac", "MacAddress", "WlanPassword"] {
+            assert_eq!(all[n], cur[n], "{n} upgraded from rev 3");
+        }
     }
 
     /// Each built-in virtual parameter against the GenieACS script it replaces (db/virtualParameters/*.js).
@@ -1258,6 +1283,14 @@ mod tests {
         let kp = l("1.KeyPassphrase");
         let ct = l("1.X_CT-COM_WPSKeyWord");
         assert_eq!(val("WlanPassword", &[(&kp, "(write-only)"), (&ct, "rahasia1")]), "rahasia1");
+        // HSAirPo XPW300: passphrase hidden (empty), WPS keyword "128" is not a WPA password (8..63 chars)
+        assert_eq!(val("WlanPassword", &[(&kp, ""), (&ct, "128")]), "");
+        // ... and its PPPoE WAN sits in WCD 5: MACs still found after the script's slots
+        let m5 = "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.5.WANPPPConnection.1.MACAddress";
+        let ip2 = "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.2.WANIPConnection.1.MACAddress";
+        for n in ["pppoeMac", "displayMac", "MacAddress"] {
+            assert_eq!(val(n, &[(m5, "64:E0:AB:88:15:D7"), (ip2, "64:E0:AB:88:15:D6")]), "64:E0:AB:88:15:D7", "{n}");
+        }
         // RXPower / gettemp / getponmode defaults and special cases
         assert_eq!(val("RXPower", &[]), "N/A");
         assert_eq!(val("gettemp", &[]), "N/A");
