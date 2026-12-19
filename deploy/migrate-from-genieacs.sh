@@ -39,9 +39,11 @@ MONGOSH="$(command -v mongosh || true)"
 mq() { "$MONGOSH" --quiet genieacs --eval "$1"; }
 NDEV="$(mq 'print(db.devices.countDocuments())' 2>/dev/null || true)"
 [[ "$NDEV" =~ ^[0-9]+$ ]] || die "database genieacs tidak bisa dibaca lewat mongosh"
-if [ -f "$DB" ] && [ -s "$DB" ]; then
-  die "ACS Rust sudah terpasang ($DB ada). Script ini untuk server yang masih GenieACS."
+if [ -f /etc/systemd/system/billinghub-acs.service ]; then
+  die "ACS Rust sudah terpasang (layanan billinghub-acs ada). Script ini untuk server yang masih GenieACS."
 fi
+# sisa percobaan yang gagal sebelum ACS Rust terpasang
+[ -f "$DB" ] && mv "$DB" "$DB.gagal-$(date +%s)" && rm -f "$DB-wal" "$DB-shm"
 
 # ---------- 1. baca pengaturan dari GenieACS ----------
 # provision "inform": const url / informInterval / AcsUser / AcsPass. Nilai teks dicetak sebagai string JSON,
@@ -107,7 +109,7 @@ case "$(uname -m)" in
   x86_64|amd64) ARCH=x86_64 ;; aarch64|arm64) ARCH=aarch64 ;; armv7l|armv7*|armv8l) ARCH=armv7 ;;
   *) die "arsitektur $(uname -m) belum didukung" ;;
 esac
-TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+TMP="$(mktemp -d)"; chmod 755 "$TMP"; trap 'rm -rf "$TMP"' EXIT
 if [ -n "${BH_PKG_FILE:-}" ]; then
   cp "$BH_PKG_FILE" "$TMP/pkg.tar.gz"
 else
@@ -160,7 +162,7 @@ systemctl disable --now billinghub-acs billinghub-l2tp.path 2>/dev/null
 [ -f $L2TP_STATE ] && mv $L2TP_STATE $BK/rust-routers.conf.\$(date +%s)
 [ -x /usr/local/sbin/billinghub-l2tp ] && [ $L2TP = 1 ] && /usr/local/sbin/billinghub-l2tp uninstall
 cd $BK/files && for f in \$(find . -type f | sed 's#^\.##'); do install -d "\$(dirname "\$f")"; cp -a ".\$f" "\$f"; done
-[ $NGINX_SITE = 1 ] && ln -sf /etc/nginx/sites-available/genieacs-nbi /etc/nginx/sites-enabled/genieacs-nbi && systemctl restart nginx
+[ $NGINX_SITE = 1 ] && ln -sf /etc/nginx/sites-available/genieacs-nbi /etc/nginx/sites-enabled/genieacs-nbi && systemctl enable nginx && systemctl restart nginx
 [ $L2TP = 1 ] && systemctl enable xl2tpd && systemctl restart xl2tpd
 systemctl enable --now $SVCS
 echo "GenieACS aktif lagi."
@@ -217,7 +219,11 @@ mv "$CFG.new" "$CFG"; chown root:bhacs "$CFG"; chmod 640 "$CFG"
 printf 'username: %s\npassword: (sama dengan login GenieACS sebelumnya)\n' "$USER_J" > /root/billinghub-acs-admin.txt; chmod 600 /root/billinghub-acs-admin.txt
 
 say "impor ke ACS Rust ..."
-runuser -u bhacs -- "$PKG/billinghub-acs" -c "$CFG" import-genieacs "$EXPORT" | tee "$BK/import.log"
+if ! runuser -u bhacs -- "$PKG/billinghub-acs" -c "$CFG" import-genieacs - < "$EXPORT" > "$BK/import.log" 2>&1; then
+  cat "$BK/import.log"; rm -f "$DB" "$DB-wal" "$DB-shm"
+  die "impor gagal — kembali ke GenieACS:  bash $BK/rollback.sh"
+fi
+cat "$BK/import.log"
 
 if [ "$L2TP" = 1 ]; then
   say "pindahkan L2TP Summon ($L2_USER) ke menu VPN L2TP ..."
