@@ -919,6 +919,7 @@ async fn cwmp_digest_auth() {
     let mut c = cfg(&dir);
     c.cwmp_username = "acs".into();
     c.cwmp_password = "rahasia-dg".into();
+    c.cwmp_auth_digest = true;
     let s = start(c).await.unwrap();
     let acs = format!("http://{}/", s.cwmp);
     let mut sim = SimCpe::new(0, "DGS", "http://127.0.0.1:1/cr", &acs);

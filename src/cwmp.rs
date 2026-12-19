@@ -182,10 +182,11 @@ fn digest_response_ok(m: &std::collections::HashMap<String, String>, pass: &str,
         }
         _ => md5_hex(&format!("{method}:{uri}")),
     };
+    // any other qop value is hashed as sent, like GenieACS (some firmwares send e.g. qop="aut")
     let expect = match qop {
         "" => md5_hex(&format!("{ha1}:{nonce}:{ha2}")),
-        "auth" | "auth-int" => md5_hex(&format!("{ha1}:{nonce}:{}:{}:{qop}:{ha2}", g("nc"), g("cnonce"))),
-        _ => return false,
+        _ if g("nc").is_empty() || g("cnonce").is_empty() => return false,
+        _ => md5_hex(&format!("{ha1}:{nonce}:{}:{}:{qop}:{ha2}", g("nc"), g("cnonce"))),
     };
     crate::util::secure_eq(&expect, &g("response").to_ascii_lowercase())
 }
@@ -775,6 +776,10 @@ mod digest_tests {
         let ha2 = md5_hex("POST:/");
         let resp = md5_hex(&format!("{sha1}:{nonce}:00000001:abcd:auth:{ha2}"));
         let h = format!(r#"Digest username="acs", realm="{REALM}", nonce="{nonce}", uri="/", algorithm=MD5-sess, qop=auth, nc=00000001, cnonce="abcd", response="{resp}""#);
+        assert!(digest_auth_ok(&h, "acs", "rahasia", "POST", b""));
+        // odd qop value hashed as sent (seen in the field: qop="aut")
+        let resp = md5_hex(&format!("{ha1}:{nonce}:00000001:abcd:aut:{ha2}"));
+        let h = format!(r#"Digest username="acs", realm="{REALM}", qop="aut", uri="/", nonce="{nonce}", nc=00000001, cnonce="abcd", response="{resp}""#);
         assert!(digest_auth_ok(&h, "acs", "rahasia", "POST", b""));
     }
 }
