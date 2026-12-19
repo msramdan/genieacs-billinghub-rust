@@ -161,6 +161,13 @@ async fn login(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> 
         return err(StatusCode::UNAUTHORIZED, "Username atau password salah");
     }
     let user = user.unwrap();
+    if auth::is_legacy_hash(&user.password_hash) {
+        // password imported from GenieACS: switch to argon2 now that we know it
+        let p = v.get("password").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        if let Ok(h) = tokio::task::spawn_blocking(move || auth::hash_password(&p)).await {
+            app.db.update_user(user.id, None, Some(&h), None);
+        }
+    }
     let t = rand_hex(24);
     app.ui_tokens.lock().insert(
         t.clone(),

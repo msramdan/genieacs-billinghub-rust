@@ -54,6 +54,12 @@ async fn auth(State(app): State<Arc<App>>, req: Request, next: Next) -> Response
     if st.nbi_username.is_empty() {
         return next.run(req).await;
     }
+    if !app.cfg.nbi_allow_ips.is_empty() {
+        let peer = req.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip());
+        if peer.is_some_and(|ip| ip_allowed(ip, &app.cfg.nbi_allow_ips)) {
+            return next.run(req).await;
+        }
+    }
     let h = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
     if basic_auth_ok(h, &st.nbi_username, &st.nbi_password) {
         next.run(req).await
@@ -65,6 +71,29 @@ async fn auth(State(app): State<Arc<App>>, req: Request, next: Next) -> Response
         )
             .into_response()
     }
+}
+
+/// `ip` matches an entry of `list`: exact address, or IPv4 `a.b.c.d/n`. IPv4-mapped IPv6 peers count as IPv4.
+pub fn ip_allowed(ip: std::net::IpAddr, list: &[String]) -> bool {
+    use std::net::IpAddr;
+    let ip = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    };
+    list.iter().any(|e| {
+        let e = e.trim();
+        if let Some((net, bits)) = e.split_once('/') {
+            match (ip, net.parse::<std::net::Ipv4Addr>(), bits.parse::<u32>()) {
+                (IpAddr::V4(a), Ok(n), Ok(b)) if b <= 32 => {
+                    let mask = if b == 0 { 0 } else { u32::MAX << (32 - b) };
+                    (u32::from(a) & mask) == (u32::from(n) & mask)
+                }
+                _ => false,
+            }
+        } else {
+            e.parse::<IpAddr>().is_ok_and(|x| x == ip)
+        }
+    })
 }
 
 fn err(code: StatusCode, msg: impl Into<String>) -> Response {
@@ -449,4 +478,21 @@ async fn health(State(app): State<Arc<App>>) -> Response {
         "uptimeSecs": app.started.elapsed().as_secs(),
     }))
     .into_response()
+}
+
+#[cfg(test)]
+mod allow_tests {
+    use super::ip_allowed;
+    #[test]
+    fn allow_list() {
+        let l = vec!["206.237.97.28".to_string(), "10.8.0.0/16".to_string(), " 2001:db8::1 ".to_string()];
+        let p = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        assert!(ip_allowed(p("206.237.97.28"), &l));
+        assert!(ip_allowed(p("::ffff:206.237.97.28"), &l));
+        assert!(!ip_allowed(p("206.237.97.29"), &l));
+        assert!(ip_allowed(p("10.8.200.1"), &l) && !ip_allowed(p("10.9.0.1"), &l));
+        assert!(ip_allowed(p("2001:db8::1"), &l));
+        assert!(!ip_allowed(p("1.2.3.4"), &[]));
+        assert!(!ip_allowed(p("1.2.3.4"), &["bogus/99".to_string()]));
+    }
 }

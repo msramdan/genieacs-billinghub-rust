@@ -23,10 +23,16 @@ pub struct Config {
     /// NBI HTTP Basic auth. Empty username = NBI open (GenieACS default behaviour).
     pub nbi_username: String,
     pub nbi_password: String,
+    /// NBI clients allowed without Basic auth (exact IP or IPv4 CIDR), e.g. the billing server.
+    /// Same idea as the nginx `satisfy any` setup used in front of GenieACS. Empty = everyone needs auth.
+    pub nbi_allow_ips: Vec<String>,
 
     /// CWMP HTTP Basic auth required from CPEs. Empty username = no auth.
     pub cwmp_username: String,
     pub cwmp_password: String,
+    /// Push cwmp_username/password to CPEs but also accept CPEs that send no / other credentials, like GenieACS
+    /// without `cwmp.auth`. Used after migrating from GenieACS so not-yet-provisioned CPEs are not locked out.
+    pub cwmp_auth_optional: bool,
 
     /// Pushed to <root>ManagementServer.URL on bootstrap when set (domain migration).
     pub acs_url: String,
@@ -84,8 +90,10 @@ impl Default for Config {
             admin_password: "admin".into(),
             nbi_username: String::new(),
             nbi_password: String::new(),
+            nbi_allow_ips: Vec::new(),
             cwmp_username: String::new(),
             cwmp_password: String::new(),
+            cwmp_auth_optional: false,
             acs_url: String::new(),
             cr_username: String::new(),
             cr_password: String::new(),
@@ -162,6 +170,9 @@ impl Config {
         s("BH_CR_PASSWORD", &mut self.cr_password);
         s("BH_L2TP_DIR", &mut self.l2tp_dir);
         s("BH_L2TP_RUN_DIR", &mut self.l2tp_run_dir);
+        if let Ok(v) = std::env::var("BH_NBI_ALLOW_IPS") {
+            self.nbi_allow_ips = v.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
+        }
         if let Ok(v) = std::env::var("BH_PERIODIC_INFORM_INTERVAL") {
             if let Ok(n) = v.parse() {
                 self.periodic_inform_interval = n;

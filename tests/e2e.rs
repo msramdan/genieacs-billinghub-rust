@@ -844,3 +844,68 @@ async fn billing_app_queries_like_genieacs() {
 fn urlencoding_path(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
+
+/// After a migration from GenieACS: the billing server's IP reaches the NBI without credentials, everyone else
+/// needs them; CPEs without the ACS credentials are still served (GenieACS had no `cwmp.auth`) and get them pushed;
+/// imported devices keep their tags and UI users log in with their GenieACS password.
+#[tokio::test]
+async fn migrated_from_genieacs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(&dir);
+    c.nbi_username = "admin".into();
+    c.nbi_password = "nbi-pass".into();
+    c.cwmp_username = "admin".into();
+    c.cwmp_password = "acs-pass-1".into();
+    c.cwmp_auth_optional = true;
+    {
+        // GenieACS export: one tagged device, one user (password "rahasia-123")
+        let db = billinghub_acs::db::Db::open(&c.db_path).unwrap();
+        let salt = "a1b2c3".repeat(10);
+        let pw = "44e1cd2c2d1b3b6a11bb5227382b4a4127bb874acfeb901ec0c500e86e98ce59805275f90d1d5db04084258f10a8617d9c6b7ce99fc976e657789df34d9f6bf87c327a9f8c79e265bf1634f62f9ec438d1088ef367e8b3b4ff51aec391ed5d1859f390d7d0c8341c35359a5faf08aee2be35959940de4922621ad10cc649660e";
+        let data = format!(
+            "{}\n{}\n",
+            r#"{"t":"dev","id":"AABBCC-F670L-OLD1","oui":"AABBCC","pc":"F670L","sn":"OLD1","mf":"ZTE","inf":1000,"tags":["ODP-7"],"p":[["InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANPPPConnection.1.Username","pel-0701","xsd:string",true,false,900]]}"#,
+            format!(r#"{{"t":"user","u":"noc","pw":"{pw}","salt":"{salt}","roles":"admin"}}"#)
+        );
+        let st = billinghub_acs::import::import_genieacs(&db, data.as_bytes()).unwrap();
+        assert_eq!((st.devices_created, st.users_created), (1, 1));
+    }
+    // allowlisted (127.0.0.1 is where the test talks from)
+    let mut allowed = c.clone();
+    allowed.nbi_allow_ips = vec!["127.0.0.1".into()];
+    let s = start(allowed).await.unwrap();
+    let r = reqwest::get(format!("http://{}/devices/?projection=_id,_tags,VirtualParameters.pppoeUsername", s.nbi)).await.unwrap();
+    assert_eq!(r.status(), 200, "allowlisted IP needs no NBI auth");
+    let v: Value = r.json().await.unwrap();
+    let d = v.as_array().unwrap().iter().find(|d| d["_id"] == "AABBCC-F670L-OLD1").expect("imported device");
+    assert_eq!(d["_tags"], json!(["ODP-7"]));
+    assert_eq!(d["VirtualParameters"]["pppoeUsername"]["_value"], json!("pel-0701"));
+
+    // a CPE that does not know the ACS credentials yet is served and gets them
+    let acs = format!("http://{}/", s.cwmp);
+    let sim = SimCpe::new(3, "MIG", "http://127.0.0.1:1/cr", &acs);
+    let cpe = Arc::new(Mutex::new(sim));
+    billinghub_acs::sim::run_session(&cpe, &billinghub_acs::sim::device_client(), &acs, &["0 BOOTSTRAP".to_string()]).await.unwrap();
+    {
+        let c = cpe.lock().await;
+        assert!(c.spv_log.iter().any(|x| x.ends_with("ManagementServer.Username")), "{:?}", c.spv_log);
+        assert!(c.spv_log.iter().any(|x| x.ends_with("ManagementServer.Password")));
+    }
+
+    let client = reqwest::Client::new();
+    let ui = format!("http://{}", s.ui);
+    login(&client, &ui, "noc", "rahasia-123").await;
+    login(&client, &ui, "noc", "rahasia-123").await; // second time with the argon2 hash
+    drop(s);
+
+    // without the allowlist the NBI needs credentials
+    let dir2 = tempfile::tempdir().unwrap();
+    let mut c2 = cfg(&dir2);
+    c2.nbi_username = "admin".into();
+    c2.nbi_password = "nbi-pass".into();
+    c2.nbi_allow_ips = vec!["10.9.9.9".into()];
+    let s2 = start(c2).await.unwrap();
+    assert_eq!(reqwest::get(format!("http://{}/devices/", s2.nbi)).await.unwrap().status(), 401);
+    let r = client.get(format!("http://{}/devices/", s2.nbi)).basic_auth("admin", Some("nbi-pass")).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+}

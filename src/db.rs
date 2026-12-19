@@ -307,6 +307,40 @@ impl Db {
         Ok((!exists, row))
     }
 
+    /// Import a device with its parameters (migration from GenieACS). A device that already exists keeps
+    /// its data and only gets the imported tags merged in. Returns true when the device was created.
+    pub fn import_device(&self, d: &DeviceRow, params: &[ParamRow]) -> anyhow::Result<bool> {
+        let mut c = self.conn.lock();
+        let tx = c.transaction()?;
+        let created = tx.execute(
+            "INSERT OR IGNORE INTO devices(id,oui,product_class,serial,manufacturer,registered,last_inform,last_boot,
+               last_bootstrap,last_summary,ip,root,tags,provisioned) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,0,?10,?11,?12,'')",
+            params![
+                d.id, d.oui, d.product_class, d.serial, d.manufacturer, d.registered, d.last_inform, d.last_boot,
+                d.last_bootstrap, d.ip, d.root, serde_json::to_string(&d.tags)?
+            ],
+        )? == 1;
+        if created {
+            let mut st = tx.prepare_cached(
+                "INSERT OR IGNORE INTO params(device_id,path,value,type,writable,object,ts) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            )?;
+            for p in params {
+                st.execute(params![d.id, p.path, p.value, p.typ, p.writable.map(|w| w as i64), p.object as i64, p.ts])?;
+            }
+        } else if !d.tags.is_empty() {
+            let cur: String = tx.query_row("SELECT tags FROM devices WHERE id=?1", [&d.id], |r| r.get(0))?;
+            let mut tags: Vec<String> = serde_json::from_str(&cur).unwrap_or_default();
+            for t in &d.tags {
+                if !tags.contains(t) {
+                    tags.push(t.clone());
+                }
+            }
+            tx.execute("UPDATE devices SET tags=?2 WHERE id=?1", params![d.id, serde_json::to_string(&tags)?])?;
+        }
+        tx.commit()?;
+        Ok(created)
+    }
+
     pub fn get_device(&self, id: &str) -> Option<DeviceRow> {
         let c = self.conn.lock();
         c.query_row(&format!("SELECT {DEV_COLS} FROM devices WHERE id=?1"), [id], row_device)

@@ -16,10 +16,14 @@ admin_password = "change-me"
 # NBI basic auth (empty = open, like GenieACS). Protect it with a firewall or set credentials.
 nbi_username = ""
 nbi_password = ""
+# NBI clients allowed WITHOUT Basic auth (exact IP or IPv4 CIDR), e.g. the billing server:
+# nbi_allow_ips = ["206.237.97.28", "206.237.97.30"]
+nbi_allow_ips = []
 
 # CWMP basic auth required from CPEs (empty = none)
 cwmp_username = ""
 cwmp_password = ""
+cwmp_auth_optional = false        # true = push cwmp_username/password to ONTs but do not reject ONTs without them (GenieACS behaviour)
 
 # Provisioning pushed to every device on bootstrap / when these values change.
 acs_url = ""                    # force ManagementServer.URL (domain migration)

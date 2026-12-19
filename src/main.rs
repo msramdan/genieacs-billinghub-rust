@@ -10,6 +10,7 @@ async fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
     let mut cfg_path: Option<String> = std::env::var("BH_CONFIG").ok();
     let mut reset: Option<Vec<String>> = None;
+    let mut import: Option<String> = None;
     while let Some(a) = args.next() {
         match a.as_str() {
             "-c" | "--config" => cfg_path = args.next(),
@@ -17,12 +18,16 @@ async fn main() -> anyhow::Result<()> {
                 reset = Some(args.by_ref().collect());
                 break;
             }
+            "import-genieacs" => {
+                import = Some(args.next().ok_or_else(|| anyhow::anyhow!("import-genieacs <file.ndjson | ->"))?);
+                break;
+            }
             "-V" | "--version" => {
                 println!("billinghub-acs {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
             "-h" | "--help" => {
-                println!("billinghub-acs [-c config.toml]\nbillinghub-acs [-c config.toml] reset-password <username> [new-password]\n    set a user's password (random if omitted), make it an enabled admin; creates the user if missing\n\nEnv overrides: BH_DB_PATH, BH_CWMP_LISTEN, BH_NBI_LISTEN, BH_UI_LISTEN, BH_FS_LISTEN,\nBH_ADMIN_USERNAME, BH_ADMIN_PASSWORD, BH_NBI_USERNAME, BH_NBI_PASSWORD, BH_CR_USERNAME, BH_CR_PASSWORD, ...");
+                println!("billinghub-acs [-c config.toml]\nbillinghub-acs [-c config.toml] reset-password <username> [new-password]\n    set a user's password (random if omitted), make it an enabled admin; creates the user if missing\nbillinghub-acs [-c config.toml] import-genieacs <file.ndjson | ->\n    import devices (parameters, tags) and UI users from a GenieACS export (deploy/genieacs-export.js)\n\nEnv overrides: BH_DB_PATH, BH_CWMP_LISTEN, BH_NBI_LISTEN, BH_UI_LISTEN, BH_FS_LISTEN,\nBH_ADMIN_USERNAME, BH_ADMIN_PASSWORD, BH_NBI_USERNAME, BH_NBI_PASSWORD, BH_CR_USERNAME, BH_CR_PASSWORD, ...");
                 return Ok(());
             }
             other => anyhow::bail!("unknown argument: {other}"),
@@ -31,6 +36,19 @@ async fn main() -> anyhow::Result<()> {
     let cfg = Config::load(cfg_path.as_deref())?;
     if let Some(r) = reset {
         return reset_password(&cfg, r);
+    }
+    if let Some(f) = import {
+        let db = billinghub_acs::db::Db::open(&cfg.db_path)?;
+        let st = if f == "-" {
+            billinghub_acs::import::import_genieacs(&db, std::io::stdin().lock())?
+        } else {
+            billinghub_acs::import::import_genieacs(&db, std::io::BufReader::new(std::fs::File::open(&f)?))?
+        };
+        println!(
+            "devices baru: {}  sudah ada: {}  parameter: {}  device bertag: {}  user baru: {}  user diperbarui: {}  baris rusak: {}",
+            st.devices_created, st.devices_existing, st.params, st.tagged, st.users_created, st.users_updated, st.bad_lines
+        );
+        return Ok(());
     }
     if cfg.admin_password == "admin" {
         tracing::warn!("admin UI password is the default `admin` - change admin_password in config");

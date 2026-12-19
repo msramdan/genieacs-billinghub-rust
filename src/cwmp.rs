@@ -121,7 +121,7 @@ async fn handle(
 
 fn handle_sync(app: &Arc<App>, addr: SocketAddr, headers: &HeaderMap, body: &[u8]) -> Response {
     let st = app.settings();
-    if !st.cwmp_username.is_empty() {
+    if !st.cwmp_username.is_empty() && !app.cfg.cwmp_auth_optional {
         let h = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
         if !basic_auth_ok(h, &st.cwmp_username, &st.cwmp_password) {
             return (
