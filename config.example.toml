@@ -24,6 +24,7 @@ nbi_allow_ips = []
 cwmp_username = ""
 cwmp_password = ""
 cwmp_auth_optional = false        # true = push cwmp_username/password to ONTs but do not reject ONTs without them (GenieACS behaviour)
+cwmp_auth_digest = true           # challenge with Digest (like GenieACS) as well as Basic; false = Basic only
 
 # Provisioning pushed to every device on bootstrap / when these values change.
 acs_url = ""                    # force ManagementServer.URL (domain migration)

@@ -33,6 +33,9 @@ pub struct Config {
     /// Push cwmp_username/password to CPEs but also accept CPEs that send no / other credentials, like GenieACS
     /// without `cwmp.auth`. Used after migrating from GenieACS so not-yet-provisioned CPEs are not locked out.
     pub cwmp_auth_optional: bool,
+    /// Also offer / accept HTTP Digest for CWMP auth (GenieACS challenges with Digest over plain HTTP, and some ONTs,
+    /// e.g. CMDC H1s-3, only answer Digest). false = Basic-only challenge like BillingHub ACS before 0.1.5.
+    pub cwmp_auth_digest: bool,
 
     /// Pushed to <root>ManagementServer.URL on bootstrap when set (domain migration).
     pub acs_url: String,
@@ -94,6 +97,7 @@ impl Default for Config {
             cwmp_username: String::new(),
             cwmp_password: String::new(),
             cwmp_auth_optional: false,
+            cwmp_auth_digest: true,
             acs_url: String::new(),
             cr_username: String::new(),
             cr_password: String::new(),

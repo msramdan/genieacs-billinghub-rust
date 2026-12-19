@@ -909,3 +909,58 @@ async fn migrated_from_genieacs() {
     let r = client.get(format!("http://{}/devices/", s2.nbi)).basic_auth("admin", Some("nbi-pass")).send().await.unwrap();
     assert_eq!(r.status(), 200);
 }
+
+/// CPEs that only answer HTTP Digest (GenieACS challenges with Digest over plain HTTP, e.g. CMDC H1s-3) can log in:
+/// the 401 offers Digest and Basic, a Digest Inform starts the session, the rest of that session needs no
+/// credentials again, and nothing outside a session gets in without them.
+#[tokio::test]
+async fn cwmp_digest_auth() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(&dir);
+    c.cwmp_username = "acs".into();
+    c.cwmp_password = "rahasia-dg".into();
+    let s = start(c).await.unwrap();
+    let acs = format!("http://{}/", s.cwmp);
+    let mut sim = SimCpe::new(0, "DGS", "http://127.0.0.1:1/cr", &acs);
+    let inform = sim.inform_xml(&["2 PERIODIC".to_string()]);
+    let client = billinghub_acs::sim::device_client();
+    let post = |body: String| client.post(&acs).header("Content-Type", "text/xml").body(body);
+
+    let r = post(inform.clone()).send().await.unwrap();
+    assert_eq!(r.status(), 401);
+    let ch: Vec<String> = r.headers().get_all("www-authenticate").iter().map(|v| v.to_str().unwrap().to_string()).collect();
+    assert_eq!(ch.len(), 2, "{ch:?}");
+    assert!(ch[0].starts_with("Digest ") && ch[0].contains("qop=\"auth,auth-int\""), "{ch:?}");
+    assert!(ch[1].starts_with("Basic "), "{ch:?}");
+    let _ = r.text().await;
+    let (_, m) = billinghub_acs::cr::parse_challenge(&ch[0]);
+
+    let wrong = billinghub_acs::cr::digest_header("acs", "salah", "POST", "/", &m);
+    let r = post(inform.clone()).header("Authorization", wrong).send().await.unwrap();
+    assert_eq!(r.status(), 401, "wrong Digest password");
+    let _ = r.text().await;
+
+    let good = billinghub_acs::cr::digest_header("acs", "rahasia-dg", "POST", "/", &m);
+    let r = post(inform.clone()).header("Authorization", good).send().await.unwrap();
+    assert_eq!(r.status(), 200, "Digest Inform accepted");
+    let cookie = r.headers().get("set-cookie").and_then(|v| v.to_str().ok()).map(|v| v.split(';').next().unwrap().to_string());
+    let _ = r.text().await;
+    // rest of the session without Authorization: served, never 401
+    let mut req = post(String::new());
+    if let Some(ck) = &cookie {
+        req = req.header("Cookie", ck);
+    }
+    let r = req.send().await.unwrap();
+    assert!(r.status() == 200 || r.status() == 204, "in-session request: HTTP {}", r.status());
+    let _ = r.text().await;
+
+    // outside any session, no credentials: refused (fresh connection, no cookie)
+    let r = reqwest::Client::new().post(&acs).body(String::new()).send().await.unwrap();
+    assert_eq!(r.status(), 401);
+    let r = reqwest::Client::new().post(&acs).header("Cookie", "bhacs=tebakan123").body(inform).send().await.unwrap();
+    assert_eq!(r.status(), 401, "a made-up session cookie is not a login");
+
+    // Basic CPEs keep working exactly as before
+    let r = reqwest::Client::new().post(&acs).basic_auth("acs", Some("rahasia-dg")).body(sim.inform_xml(&["2 PERIODIC".to_string()])).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+}

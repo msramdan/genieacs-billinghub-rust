@@ -3,7 +3,7 @@
 use crate::app::App;
 use crate::db::InformInfo;
 use crate::soap::{self, CpeMsg, Envelope, Inform};
-use crate::util::{basic_auth_ok, device_id, now_ms, rand_hex};
+use crate::util::{basic_auth_ok, device_id, md5_hex, now_ms, rand_hex};
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -119,16 +119,98 @@ async fn handle(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+const REALM: &str = "BillingHub ACS";
+/// Nonces stay valid this long; they are stateless (timestamp + keyed hash), so any worker can check them.
+const NONCE_TTL_SECS: u64 = 900;
+
+fn nonce_secret() -> &'static str {
+    static S: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    S.get_or_init(|| rand_hex(16))
+}
+
+fn nonce_at(ts: u64) -> String {
+    format!("{ts:x}{}", &md5_hex(&format!("{}:{ts}", nonce_secret()))[..20])
+}
+
+fn new_nonce() -> String {
+    nonce_at(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0))
+}
+
+fn nonce_valid(n: &str) -> bool {
+    if n.len() <= 20 {
+        return false;
+    }
+    let Ok(ts) = u64::from_str_radix(&n[..n.len() - 20], 16) else { return false };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    ts <= now + 60 && now - ts.min(now) <= NONCE_TTL_SECS && crate::util::secure_eq(&nonce_at(ts), n)
+}
+
+/// Is this request part of a CWMP session that already started (and so already authenticated)?
+fn in_session(app: &Arc<App>, headers: &HeaderMap, conn_key: &str) -> bool {
+    let sid = cookie(headers, "bhacs").or_else(|| app.conn_index.lock().get(conn_key).cloned());
+    sid.is_some_and(|s| app.sessions.lock().contains_key(&s))
+}
+
+/// Check an HTTP Digest Authorization header (RFC 2617/7616 MD5, MD5-sess; qop none, auth, auth-int)
+/// against the expected credentials and a nonce this ACS issued.
+pub fn digest_auth_ok(header: &str, user: &str, pass: &str, method: &str, body: &[u8]) -> bool {
+    let (scheme, m) = crate::cr::parse_challenge(header);
+    if scheme != "digest" {
+        return false;
+    }
+    let g = |k: &str| m.get(k).map(String::as_str).unwrap_or("");
+    if !crate::util::secure_eq(g("username"), user) || g("realm") != REALM || !nonce_valid(g("nonce")) {
+        return false;
+    }
+    digest_response_ok(&m, pass, method, body)
+}
+
+/// The response hash check alone (no nonce / realm policy), split out so it can be tested with RFC vectors.
+fn digest_response_ok(m: &std::collections::HashMap<String, String>, pass: &str, method: &str, body: &[u8]) -> bool {
+    let g = |k: &str| m.get(k).map(String::as_str).unwrap_or("");
+    let (user, realm, nonce, uri, qop) = (g("username"), g("realm"), g("nonce"), g("uri"), g("qop"));
+    let mut ha1 = md5_hex(&format!("{user}:{realm}:{pass}"));
+    match g("algorithm").to_ascii_lowercase().as_str() {
+        "" | "md5" => {}
+        "md5-sess" => ha1 = md5_hex(&format!("{ha1}:{nonce}:{}", g("cnonce"))),
+        _ => return false,
+    }
+    let ha2 = match qop {
+        "auth-int" => {
+            use md5::{Digest, Md5};
+            md5_hex(&format!("{method}:{uri}:{:x}", Md5::digest(body)))
+        }
+        _ => md5_hex(&format!("{method}:{uri}")),
+    };
+    let expect = match qop {
+        "" => md5_hex(&format!("{ha1}:{nonce}:{ha2}")),
+        "auth" | "auth-int" => md5_hex(&format!("{ha1}:{nonce}:{}:{}:{qop}:{ha2}", g("nc"), g("cnonce"))),
+        _ => return false,
+    };
+    crate::util::secure_eq(&expect, &g("response").to_ascii_lowercase())
+}
+
 fn handle_sync(app: &Arc<App>, addr: SocketAddr, headers: &HeaderMap, body: &[u8]) -> Response {
     let st = app.settings();
     if !st.cwmp_username.is_empty() && !app.cfg.cwmp_auth_optional {
         let h = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
-        if !basic_auth_ok(h, &st.cwmp_username, &st.cwmp_password) {
-            return (
-                StatusCode::UNAUTHORIZED,
-                [(header::WWW_AUTHENTICATE, "Basic realm=\"BillingHub ACS\"")],
-            )
-                .into_response();
+        let digest = app.cfg.cwmp_auth_digest;
+        let ok = basic_auth_ok(h, &st.cwmp_username, &st.cwmp_password)
+            || (digest && h.is_some_and(|h| digest_auth_ok(h, &st.cwmp_username, &st.cwmp_password, "POST", body)))
+            // like GenieACS, credentials are checked when the session starts: a Digest CPE need not repeat them
+            // on every request of a session that already authenticated
+            || (digest && in_session(app, headers, &addr.to_string()));
+        if !ok {
+            let mut r = (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+            let hs = r.headers_mut();
+            if digest {
+                let d = format!(r#"Digest realm="{REALM}", qop="auth,auth-int", nonce="{}", algorithm=MD5"#, new_nonce());
+                if let Ok(v) = HeaderValue::from_str(&d) {
+                    hs.append(header::WWW_AUTHENTICATE, v);
+                }
+            }
+            hs.append(header::WWW_AUTHENTICATE, HeaderValue::from_static("Basic realm=\"BillingHub ACS\""));
+            return r;
         }
     }
     let text = String::from_utf8_lossy(body);
@@ -642,5 +724,57 @@ pub fn expire_sessions(app: &App) {
     for s in old {
         tracing::debug!(device = %s.device_id, "session timed out");
         finish_session(app, s);
+    }
+}
+
+#[cfg(test)]
+mod digest_tests {
+    use super::*;
+
+    fn map(h: &str) -> std::collections::HashMap<String, String> {
+        crate::cr::parse_challenge(h).1
+    }
+
+    #[test]
+    fn rfc2617_vector() {
+        let m = map(r#"Digest username="Mufasa", realm="testrealm@host.com", nonce="dcd98b7102dd2f0e8b11d0f600bfb0c093", uri="/dir/index.html", qop=auth, nc=00000001, cnonce="0a4f113b", response="6629fae49393a05397450978507c4ef1", opaque="5ccc069c403ebaf9f0171e9517f40e41""#);
+        assert!(digest_response_ok(&m, "Circle Of Life", "GET", b""));
+        assert!(!digest_response_ok(&m, "salah", "GET", b""));
+        assert!(!digest_response_ok(&m, "Circle Of Life", "POST", b""));
+    }
+
+    #[test]
+    fn issued_nonce_roundtrip() {
+        let ch = map(&format!(r#"Digest realm="{REALM}", qop="auth,auth-int", nonce="{}""#, new_nonce()));
+        let h = crate::cr::digest_header("acs", "rahasia", "POST", "/", &ch);
+        assert!(digest_auth_ok(&h, "acs", "rahasia", "POST", b"<x/>"));
+        assert!(!digest_auth_ok(&h, "acs", "salah", "POST", b"<x/>"));
+        assert!(!digest_auth_ok(&h, "lain", "rahasia", "POST", b"<x/>"));
+        // no qop (RFC 2069 style CPEs)
+        let ch2 = map(&format!(r#"Digest realm="{REALM}", nonce="{}""#, new_nonce()));
+        assert!(digest_auth_ok(&crate::cr::digest_header("acs", "rahasia", "POST", "/", &ch2), "acs", "rahasia", "POST", b""));
+        // a nonce we did not issue, or an expired one, is refused
+        let forged = map(&format!(r#"Digest realm="{REALM}", qop="auth", nonce="{}""#, "65000000aaaaaaaaaaaaaaaaaaaa"));
+        assert!(!digest_auth_ok(&crate::cr::digest_header("acs", "rahasia", "POST", "/", &forged), "acs", "rahasia", "POST", b""));
+        let old = map(&format!(r#"Digest realm="{REALM}", qop="auth", nonce="{}""#, nonce_at(1_000_000)));
+        assert!(!digest_auth_ok(&crate::cr::digest_header("acs", "rahasia", "POST", "/", &old), "acs", "rahasia", "POST", b""));
+        assert!(!digest_auth_ok("Basic YWNzOnJhaGFzaWE=", "acs", "rahasia", "POST", b""));
+    }
+
+    #[test]
+    fn auth_int_and_md5_sess() {
+        let nonce = new_nonce();
+        let (ha1, body) = (md5_hex(&format!("acs:{REALM}:rahasia")), b"<soap/>");
+        use md5::{Digest, Md5};
+        let ha2 = md5_hex(&format!("POST:/:{:x}", Md5::digest(body)));
+        let resp = md5_hex(&format!("{ha1}:{nonce}:00000001:abcd:auth-int:{ha2}"));
+        let h = format!(r#"Digest username="acs", realm="{REALM}", nonce="{nonce}", uri="/", qop=auth-int, nc=00000001, cnonce="abcd", response="{resp}""#);
+        assert!(digest_auth_ok(&h, "acs", "rahasia", "POST", body));
+        assert!(!digest_auth_ok(&h, "acs", "rahasia", "POST", b"<lain/>"), "auth-int covers the body");
+        let sha1 = md5_hex(&format!("{ha1}:{nonce}:abcd"));
+        let ha2 = md5_hex("POST:/");
+        let resp = md5_hex(&format!("{sha1}:{nonce}:00000001:abcd:auth:{ha2}"));
+        let h = format!(r#"Digest username="acs", realm="{REALM}", nonce="{nonce}", uri="/", algorithm=MD5-sess, qop=auth, nc=00000001, cnonce="abcd", response="{resp}""#);
+        assert!(digest_auth_ok(&h, "acs", "rahasia", "POST", b""));
     }
 }
