@@ -3,7 +3,7 @@
 use crate::app::App;
 use crate::db::InformInfo;
 use crate::soap::{self, CpeMsg, Envelope, Inform};
-use crate::util::{basic_auth_ok, device_id, md5_hex, now_ms, rand_hex};
+use crate::util::{basic_auth_ok, device_id, legacy_device_id, md5_hex, now_ms, rand_hex};
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -246,7 +246,12 @@ fn start_session(
         return StatusCode::BAD_REQUEST.into_response();
     }
     let now = now_ms();
-    let id = device_id(&inf.oui, &inf.product_class, &inf.serial);
+    // GenieACS-format id; a device registered by an older version under the legacy id keeps that record
+    let id = {
+        let g = device_id(&inf.oui, &inf.product_class, &inf.serial);
+        let l = legacy_device_id(&inf.oui, &inf.product_class, &inf.serial);
+        if l != g && app.db.get_device(&g).is_none() && app.db.get_device(&l).is_some() { l } else { g }
+    };
     let boot = inf.events.iter().any(|e| e.starts_with("1 "));
     let bootstrap = inf.events.iter().any(|e| e.starts_with("0 "));
     let root = if inf.params.iter().any(|p| p.0.starts_with("Device.")) {

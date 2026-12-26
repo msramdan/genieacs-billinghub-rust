@@ -47,18 +47,37 @@ pub fn encode_component(s: &str) -> String {
     out
 }
 
-/// GenieACS-style device id: OUI-ProductClass-Serial (ProductClass omitted when empty).
-pub fn device_id(oui: &str, product_class: &str, serial: &str) -> String {
-    if product_class.is_empty() {
-        format!("{}-{}", encode_component(oui), encode_component(serial))
-    } else {
-        format!(
-            "{}-{}-{}",
-            encode_component(oui),
-            encode_component(product_class),
-            encode_component(serial)
-        )
+/// GenieACS `generateDeviceId()` escaping: everything except alphanumerics and '_' becomes %XX.
+fn device_id_part(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b == b'_' {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:X}", b));
+        }
     }
+    out
+}
+
+fn join_id(enc: fn(&str) -> String, oui: &str, product_class: &str, serial: &str) -> String {
+    if product_class.is_empty() {
+        format!("{}-{}", enc(oui), enc(serial))
+    } else {
+        format!("{}-{}-{}", enc(oui), enc(product_class), enc(serial))
+    }
+}
+
+/// GenieACS device id: OUI-ProductClass-Serial (ProductClass omitted when empty), escaped exactly like
+/// GenieACS so devices imported from it (and ids stored by billing apps) keep matching.
+pub fn device_id(oui: &str, product_class: &str, serial: &str) -> String {
+    join_id(device_id_part, oui, product_class, serial)
+}
+
+/// The id older billinghub-acs versions (<= 0.1.6) used: like `device_id` but leaving `.!~*'()` as is.
+/// Differs only when one of those characters is present (e.g. "ZXHN F650(GPON ONU)").
+pub fn legacy_device_id(oui: &str, product_class: &str, serial: &str) -> String {
+    join_id(encode_component, oui, product_class, serial)
 }
 
 pub fn url_decode(s: &str) -> String {
@@ -157,6 +176,11 @@ mod tests {
     fn device_id_matches_genieacs() {
         assert_eq!(device_id("B4E46B", "GM220-S", "ZICG27878015"), "B4E46B-GM220%2DS-ZICG27878015");
         assert_eq!(device_id("00259E", "", "ABC"), "00259E-ABC");
+        // GenieACS escapes everything but [A-Za-z0-9_]
+        assert_eq!(device_id("DC7137", "ZXHN F650(GPON ONU)", "3A865DC7137FEFD50"), "DC7137-ZXHN%20F650%28GPON%20ONU%29-3A865DC7137FEFD50");
+        assert_eq!(device_id("00E0FC", "HG8245H.v2", "A_1"), "00E0FC-HG8245H%2Ev2-A_1");
+        assert_eq!(legacy_device_id("DC7137", "ZXHN F650(GPON ONU)", "X"), "DC7137-ZXHN%20F650(GPON%20ONU)-X");
+        assert_eq!(legacy_device_id("B4E46B", "GM220-S", "Z"), device_id("B4E46B", "GM220-S", "Z"));
     }
     #[test]
     fn query_parsing() {
