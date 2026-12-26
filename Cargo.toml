@@ -1,6 +1,6 @@
 [package]
 name = "billinghub-acs"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
 description = "BillingHub ACS - TR-069 (CWMP) Auto Configuration Server in Rust with SQLite"
 license = "MIT"

@@ -614,6 +614,9 @@ fn on_fault(app: &Arc<App>, s: &mut Session, code: &str, message: &str, detail: 
                 }
                 return;
             }
+            if let Some((path, value, _)) = vals.first() {
+                crate::rules::preset_rejected(app, &s.device_id, path, value);
+            }
         }
     }
     // Background GetParameterNames of a host / WiFi-client subtree the CPE refuses: nothing to record.

@@ -628,14 +628,32 @@ fn event_matches(want: &[String], got: &[String]) -> bool {
         })
 }
 
+/// A preset value already sent is not sent again for an hour, even when the CPE reads it back differently
+/// (masked passwords) or does not report it at all.
+const PRESET_RESEND_MS: i64 = 3_600_000;
+/// A preset value the CPE rejected (9003 / 9005 / 9007 ...) is retried after a day, like GenieACS `declare()`
+/// with a daily timestamp, instead of faulting again at every inform.
+const PRESET_REJECT_MS: i64 = 86_400_000;
+
+/// The CPE rejected this single preset value: do not send it again for a day.
+pub fn preset_rejected(app: &App, device_id: &str, path: &str, value: &str) {
+    let until = crate::util::now_ms() + PRESET_REJECT_MS;
+    app.preset_memo.lock().insert((device_id.to_string(), path.to_string()), (value.to_string(), until));
+}
+
 /// Steps contributed by matching presets for this inform.
 pub fn preset_steps(app: &App, device_id: &str, events: &[String]) -> Vec<Step> {
+    if events.iter().any(|e| e.starts_with("0 ") || e.starts_with("1 ")) {
+        // (factory) reboot: the CPE may have lost what was set, send everything again
+        app.preset_memo.lock().retain(|(d, _), _| d != device_id);
+    }
     // only enabled presets for this inform's events: nothing is read from the database otherwise
     let list: Vec<(String, PDef)> = presets(app).into_iter().filter(|(_, p)| p.enabled && event_matches(&p.events, events)).collect();
     if list.is_empty() {
         return vec![];
     }
     let Some(dev) = app.db.get_device(device_id) else { return vec![] };
+    let now = crate::util::now_ms();
     let params = app.db.get_params(device_id);
     let mut pmap: crate::query::ParamMap = params.iter().map(|p| ((device_id.to_string(), p.path.clone()), p.clone())).collect();
     if list.iter().any(|(_, p)| p.precondition.to_string().contains(VP_ROOT)) {
@@ -663,14 +681,17 @@ pub fn preset_steps(app: &App, device_id: &str, events: &[String]) -> Vec<Step> 
                 Action::Value { name, value, value_type } => {
                     let typ = if value_type.is_empty() { "xsd:string".to_string() } else { value_type.clone() };
                     let targets = if let Some(vp) = name.strip_prefix(VP_ROOT) {
-                        expand_set(app, device_id, vp, value, &typ).unwrap_or_default()
+                        // only parameters this CPE has: like GenieACS `declare()`, a name the device does not
+                        // have is skipped instead of being sent (and rejected with 9003 / 9005 at every inform)
+                        expand_set(app, device_id, vp, value, &typ).unwrap_or_default().into_iter().filter(|(p, _, _)| params.iter().any(|x| &x.path == p)).collect()
                     } else {
                         let t = params.iter().find(|x| &x.path == name).map(|x| x.typ.clone()).filter(|t| t.starts_with("xsd:")).unwrap_or(typ);
                         vec![(name.clone(), value.clone(), t)]
                     };
                     for (path, v, t) in targets {
                         let current = params.iter().find(|x| x.path == path).and_then(|x| x.value.clone());
-                        if current.as_deref() != Some(v.as_str()) && !spv.iter().any(|x| x.0 == path) {
+                        let recent = app.preset_memo.lock().get(&(device_id.to_string(), path.clone())).is_some_and(|(sent, until)| sent == &v && *until > now);
+                        if current.as_deref() != Some(v.as_str()) && !recent && !spv.iter().any(|x| x.0 == path) {
                             spv.push((path, v, t));
                         }
                     }
@@ -700,6 +721,14 @@ pub fn preset_steps(app: &App, device_id: &str, events: &[String]) -> Vec<Step> 
         app.db.set_tags(device_id, &tags);
     }
     if !spv.is_empty() {
+        let mut memo = app.preset_memo.lock();
+        if memo.len() > 200_000 {
+            memo.retain(|_, (_, until)| *until > now);
+        }
+        for (path, v, _) in &spv {
+            memo.insert((device_id.to_string(), path.clone()), (v.clone(), now + PRESET_RESEND_MS));
+        }
+        drop(memo);
         steps.insert(0, Step::new(Rpc::Spv(spv), Purpose::Preset));
     }
     steps
@@ -1415,6 +1444,47 @@ mod tests {
         app.db.delete_rule("preset", "vendor-zte-remote");
         seed_presets(&app);
         assert!(!presets(&app).iter().any(|(n, _)| n == "vendor-zte-remote"));
+    }
+
+    #[test]
+    fn preset_values_are_not_resent_or_retried_every_inform() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::Config::default();
+        cfg.db_path = dir.path().join("t.db").display().to_string();
+        let app = crate::app::App::new(cfg).unwrap();
+        let id = "1C25E1-MQ220-CIOT1";
+        app.db
+            .inform_device(&crate::db::InformInfo { id, oui: "1C25E1", product_class: "MQ220", serial: "CIOT1", manufacturer: "CIOT", ip: "", root: "InternetGatewayDevice.", boot: false, bootstrap: false, now: 1 })
+            .unwrap();
+        let a = "InternetGatewayDevice.X_Test.A";
+        let b = "InternetGatewayDevice.X_Test.B";
+        app.db.upsert_values(id, &[(a.into(), "old".into(), "xsd:string".into()), (b.into(), "".into(), "xsd:string".into())], 1);
+        let preset = |va: &str| json!({"description": "t", "enabled": true, "weight": 0, "precondition": {}, "events": [], "actions": [
+            {"type": "value", "name": a, "value": va, "valueType": "xsd:string"},
+            {"type": "value", "name": b, "value": "secret", "valueType": "xsd:string"}]});
+        app.db.put_rule("preset", "t", &preset("new"));
+        let names = |steps: &[Step]| -> Vec<String> {
+            steps.iter().flat_map(|s| match &s.rpc { Rpc::Spv(v) => v.iter().map(|x| x.0.clone()).collect(), _ => vec![] }).collect()
+        };
+        let per = ["2 PERIODIC".to_string()];
+        let vc = ["4 VALUE CHANGE".to_string()];
+        assert_eq!(names(&preset_steps(&app, id, &per)), vec![a.to_string(), b.to_string()], "first inform sends both");
+        // B reads back masked (empty) and A was rejected by the CPE: neither is sent again at the next informs
+        preset_rejected(&app, id, a, "new");
+        assert!(preset_steps(&app, id, &vc).is_empty(), "no resend / retry storm");
+        assert!(preset_steps(&app, id, &per).is_empty());
+        // a new value from the admin goes out at once
+        app.db.put_rule("preset", "t", &preset("newer"));
+        assert_eq!(names(&preset_steps(&app, id, &per)), vec![a.to_string()]);
+        // a reboot clears the memory: everything that still differs is sent again
+        assert_eq!(names(&preset_steps(&app, id, &["1 BOOT".to_string()])), vec![a.to_string(), b.to_string()]);
+        // a virtual parameter is only written to the names this CPE has
+        let sp = "InternetGatewayDevice.DeviceInfo.X_CT-COM_TeleComAccount.Password";
+        app.db.upsert_values(id, &[(sp.into(), "".into(), "xsd:string".into())], 1);
+        app.db.put_rule("preset", "t", &json!({"description": "t", "enabled": true, "weight": 0, "precondition": {}, "events": [], "actions": [
+            {"type": "value", "name": "VirtualParameters.superPassword", "value": "S3cret", "valueType": "xsd:string"},
+            {"type": "value", "name": "VirtualParameters.userAdmin", "value": "user", "valueType": "xsd:string"}]}));
+        assert_eq!(names(&preset_steps(&app, id, &["1 BOOT".to_string()])), vec![sp.to_string()], "no userAdmin names on this CPE: nothing sent for it");
     }
 
 }

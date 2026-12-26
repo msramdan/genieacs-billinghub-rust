@@ -29,6 +29,9 @@ pub struct App {
     /// device id -> (last live refresh, last hosts discovery), ms. In memory: after a restart every device
     /// is refreshed once at its next inform.
     pub refresh_marks: Mutex<HashMap<String, (i64, i64)>>,
+    /// (device id, parameter) -> (value, until ms): a preset value recently sent (or rejected by the CPE) is not
+    /// sent again before `until`, like the daily timestamp in GenieACS `declare()`. In memory; cleared on boot.
+    pub preset_memo: Mutex<HashMap<(String, String), (String, i64)>>,
 }
 
 impl App {
@@ -55,6 +58,7 @@ impl App {
             http,
             started: Instant::now(),
             refresh_marks: Mutex::new(HashMap::new()),
+            preset_memo: Mutex::new(HashMap::new()),
         });
         crate::rules::seed_defaults(&app);
         Ok(app)
