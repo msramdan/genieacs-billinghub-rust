@@ -391,6 +391,101 @@ fn device_brief(d: &crate::db::DeviceRow, summary: Value, now: i64) -> Value {
     v
 }
 
+/// Device-list columns the UI can sort on (`sort=` query value).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SortKey {
+    Serial,
+    Pppoe,
+    WanIp,
+    Ssid,
+    Firmware,
+    Rx,
+    Uptime,
+    Inform,
+}
+
+impl SortKey {
+    fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "serial" => Self::Serial,
+            "pppoe" => Self::Pppoe,
+            "wanIp" => Self::WanIp,
+            "ssid" => Self::Ssid,
+            "firmware" => Self::Firmware,
+            "rxPower" => Self::Rx,
+            "uptime" => Self::Uptime,
+            "lastInform" => Self::Inform,
+            _ => return None,
+        })
+    }
+    /// SUMMARY_LIKE patterns `summarize` needs for this column (empty = column is on the device row).
+    fn patterns(self) -> &'static [&'static str] {
+        let l = crate::db::SUMMARY_LIKE;
+        match self {
+            Self::Serial | Self::Inform => &[],
+            Self::Pppoe => &l[0..2],
+            Self::WanIp => &l[2..4],
+            Self::Ssid => &l[4..6],
+            Self::Firmware => &l[6..7],
+            Self::Uptime => &l[7..8],
+            Self::Rx => &l[8..9],
+        }
+    }
+}
+
+/// Sort value of one device: numbers order before text; `None` (no value) always goes last.
+#[derive(Debug, PartialEq, PartialOrd)]
+enum SortVal {
+    Num(f64),
+    Text(String),
+}
+
+fn sort_val(key: SortKey, d: &crate::db::DeviceRow, summary: Option<&Value>) -> Option<SortVal> {
+    let field = |k: &str| summary.and_then(|s| s.get(k));
+    let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(|s| SortVal::Text(s.to_lowercase()));
+    match key {
+        SortKey::Serial => Some(SortVal::Text(d.serial.to_lowercase())),
+        SortKey::Inform => Some(SortVal::Num(d.last_inform as f64)),
+        SortKey::Pppoe => text(field("pppoe")),
+        SortKey::Firmware => text(field("firmware")),
+        SortKey::Ssid => text(field("ssid").and_then(|v| v.get(0))),
+        SortKey::WanIp => {
+            let v = field("wanIp").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
+            Some(match v.parse::<std::net::Ipv4Addr>() {
+                Ok(ip) => SortVal::Num(u32::from(ip) as f64),
+                Err(_) => SortVal::Text(v.to_lowercase()),
+            })
+        }
+        SortKey::Uptime => field("uptime").and_then(Value::as_u64).map(|n| SortVal::Num(n as f64)),
+        SortKey::Rx => field("rxPower").and_then(Value::as_str).and_then(rx_dbm).map(SortVal::Num),
+    }
+}
+
+/// Sort `devs` in place by `key` (`desc` reverses values only: devices without a value stay last).
+/// Ties are broken by device id so paging is deterministic (no device on two pages, none skipped).
+fn sort_devices(devs: &mut [crate::db::DeviceRow], key: SortKey, desc: bool, summaries: &HashMap<String, Value>) {
+    use std::cmp::Ordering;
+    let mut keyed: Vec<(Option<SortVal>, usize)> =
+        devs.iter().enumerate().map(|(i, d)| (sort_val(key, d, summaries.get(&d.id)), i)).collect();
+    keyed.sort_by(|(a, ia), (b, ib)| {
+        let ord = match (a, b) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Greater,
+            (Some(_), None) => Ordering::Less,
+            (Some(x), Some(y)) => {
+                let o = x.partial_cmp(y).unwrap_or(Ordering::Equal);
+                if desc { o.reverse() } else { o }
+            }
+        };
+        ord.then_with(|| devs[*ia].id.cmp(&devs[*ib].id))
+    });
+    let order: Vec<usize> = keyed.into_iter().map(|(_, i)| i).collect();
+    let sorted: Vec<crate::db::DeviceRow> = order.iter().map(|&i| devs[i].clone()).collect();
+    for (slot, d) in devs.iter_mut().zip(sorted) {
+        *slot = d;
+    }
+}
+
 async fn devices(State(app): State<Arc<App>>, RawQuery(raw): RawQuery) -> Json<Value> {
     let q = parse_query(raw.as_deref());
     let search = qget(&q, "q").unwrap_or("").trim().to_lowercase();
@@ -398,13 +493,15 @@ async fn devices(State(app): State<Arc<App>>, RawQuery(raw): RawQuery) -> Json<V
     let tag = qget(&q, "tag").unwrap_or("").to_string();
     let page: usize = qget(&q, "page").and_then(|s| s.parse().ok()).unwrap_or(1).max(1);
     let size: usize = qget(&q, "size").and_then(|s| s.parse().ok()).unwrap_or(50).clamp(1, 500);
+    let sort = qget(&q, "sort").and_then(SortKey::parse);
+    let desc = qget(&q, "dir") == Some("desc");
     let app2 = app.clone();
     let out = tokio::task::spawn_blocking(move || {
         let now = now_ms();
         let hits = if search.is_empty() { Default::default() } else { app2.db.search_values(&search) };
         let all = app2.db.list_devices();
         let mut counts = HashMap::from([("online", 0), ("idle", 0), ("offline", 0)]);
-        let filtered: Vec<_> = all
+        let mut filtered: Vec<_> = all
             .into_iter()
             .filter(|d| {
                 search.is_empty()
@@ -423,6 +520,19 @@ async fn devices(State(app): State<Arc<App>>, RawQuery(raw): RawQuery) -> Json<V
             })
             .collect();
         let total = filtered.len();
+        // default order: last inform, newest first (from list_devices)
+        if let Some(key) = sort {
+            let mut summaries = HashMap::new();
+            if !key.patterns().is_empty() {
+                let ids: Vec<String> = filtered.iter().map(|d| d.id.clone()).collect();
+                let mut rows: HashMap<String, Vec<(String, String)>> = HashMap::new();
+                for (dev, path, val) in app2.db.summary_rows_like(&ids, key.patterns()) {
+                    rows.entry(dev).or_default().push((path, val));
+                }
+                summaries = rows.into_iter().map(|(dev, r)| (dev, summarize(r))).collect();
+            }
+            sort_devices(&mut filtered, key, desc, &summaries);
+        }
         let page_devs: Vec<_> = filtered.into_iter().skip((page - 1) * size).take(size).collect();
         let ids: Vec<String> = page_devs.iter().map(|d| d.id.clone()).collect();
         let mut by_dev: HashMap<String, Vec<(String, String)>> = HashMap::new();
@@ -878,5 +988,137 @@ async fn delete_file(State(app): State<Arc<App>>, Extension(me): Extension<UiSes
             StatusCode::OK.into_response()
         }
         Err(r) => r,
+    }
+}
+
+#[cfg(test)]
+mod sort_tests {
+    use super::*;
+    use crate::db::{Db, DeviceRow};
+
+    fn dev(id: &str, serial: &str, last_inform: i64) -> DeviceRow {
+        DeviceRow { id: id.into(), serial: serial.into(), last_inform, ..Default::default() }
+    }
+    fn sum(rows: &[(&str, &str)]) -> Value {
+        summarize(rows.iter().map(|(p, v)| (p.to_string(), v.to_string())).collect())
+    }
+    fn order(devs: &[DeviceRow]) -> Vec<&str> {
+        devs.iter().map(|d| d.id.as_str()).collect()
+    }
+    const PPP: &str = "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANPPPConnection.1.Username";
+    const IP: &str = "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANPPPConnection.1.ExternalIPAddress";
+    const RX: &str = "InternetGatewayDevice.WANDevice.1.X_GponInterafceConfig.RXPower";
+    const UP: &str = "InternetGatewayDevice.DeviceInfo.UpTime";
+
+    #[test]
+    fn text_sort_az_za_missing_last_ties_by_id() {
+        let mut devs = vec![dev("d", "S4", 1), dev("a", "S1", 1), dev("c", "S3", 1), dev("b", "S2", 1), dev("e", "S5", 1)];
+        let s: HashMap<String, Value> = [
+            ("a", sum(&[(PPP, "budi")])),
+            ("b", sum(&[(PPP, "Andi")])),
+            ("c", sum(&[(PPP, "citra")])),
+            ("d", sum(&[(PPP, "andi")])), // same as b ignoring case: tie broken by id
+            ("e", sum(&[])),              // no PPPoE
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        sort_devices(&mut devs, SortKey::Pppoe, false, &s);
+        assert_eq!(order(&devs), ["b", "d", "a", "c", "e"]);
+        sort_devices(&mut devs, SortKey::Pppoe, true, &s);
+        assert_eq!(order(&devs), ["c", "a", "b", "d", "e"], "Z-A, missing value still last, ties still by id");
+        sort_devices(&mut devs, SortKey::Serial, true, &HashMap::new());
+        assert_eq!(order(&devs), ["e", "d", "c", "b", "a"]);
+    }
+
+    #[test]
+    fn numeric_columns_sort_by_number() {
+        let mut devs = vec![dev("a", "A", 30), dev("b", "B", 10), dev("c", "C", 20), dev("d", "D", 5)];
+        let s: HashMap<String, Value> = [
+            // raw 0.1 uW (79 = -21.0 dBm) and dBm values must compare in dBm
+            ("a", sum(&[(RX, "-25.5"), (IP, "10.0.0.20"), (UP, "100")])),
+            ("b", sum(&[(RX, "79"), (IP, "10.0.0.3"), (UP, "9")])),
+            ("c", sum(&[(RX, "-19.2"), (IP, "9.255.0.1"), (UP, "86400")])),
+            ("d", sum(&[(RX, "nan"), (IP, "0.0.0.0")])),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        sort_devices(&mut devs, SortKey::Rx, false, &s);
+        assert_eq!(order(&devs), ["a", "b", "c", "d"], "-25.5 < -21.0 < -19.2, unreadable last");
+        sort_devices(&mut devs, SortKey::WanIp, false, &s);
+        assert_eq!(order(&devs), ["d", "c", "b", "a"], "IPs compare numerically, not as text");
+        sort_devices(&mut devs, SortKey::Uptime, true, &s);
+        assert_eq!(order(&devs), ["c", "a", "b", "d"]);
+        sort_devices(&mut devs, SortKey::Inform, false, &HashMap::new());
+        assert_eq!(order(&devs), ["d", "b", "c", "a"]);
+    }
+
+    #[test]
+    fn unknown_sort_key_is_ignored() {
+        assert_eq!(SortKey::parse("lastInform"), Some(SortKey::Inform));
+        assert_eq!(SortKey::parse("id; DROP TABLE devices"), None);
+        assert_eq!(SortKey::parse(""), None);
+    }
+
+    /// More devices than one IN(...) chunk: every row comes back, and pages of the sorted list
+    /// cover each device exactly once.
+    #[test]
+    fn chunked_rows_and_stable_pages() {
+        let db = Db::open(":memory:").unwrap();
+        let n = 1234;
+        let ids: Vec<String> = (0..n).map(|i| format!("dev{i:05}")).collect();
+        for (i, id) in ids.iter().enumerate() {
+            // every 3rd device shares the same PPPoE name to force ties
+            db.upsert_values(id, &[(PPP.into(), format!("user{}", (i / 3) % 97), "xsd:string".into()), (UP.into(), "5".into(), "xsd:unsignedInt".into())], 1);
+        }
+        let rows = db.summary_rows_like(&ids, SortKey::Pppoe.patterns());
+        assert_eq!(rows.len(), n, "one PPPoE row per device, none lost between chunks");
+        let mut by: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        for (d, p, v) in rows {
+            by.entry(d).or_default().push((p, v));
+        }
+        let s: HashMap<String, Value> = by.into_iter().map(|(d, r)| (d, summarize(r))).collect();
+        let mut devs: Vec<DeviceRow> = ids.iter().rev().map(|id| dev(id, id, 1)).collect();
+        sort_devices(&mut devs, SortKey::Pppoe, true, &s);
+        let mut again = devs.clone();
+        again.reverse();
+        sort_devices(&mut again, SortKey::Pppoe, true, &s);
+        assert_eq!(order(&devs), order(&again), "same input set -> same order whatever the starting order");
+        let mut seen = std::collections::HashSet::new();
+        for page in devs.chunks(50) {
+            for d in page {
+                assert!(seen.insert(d.id.clone()), "device on two pages");
+            }
+        }
+        assert_eq!(seen.len(), n);
+    }
+
+    /// Timing of the sort path on a realistic size (2000 ONTs x 300 params); run with --ignored.
+    #[test]
+    #[ignore]
+    fn bench_sort_2000_devices() {
+        let db = Db::open(":memory:").unwrap();
+        let ids: Vec<String> = (0..2000).map(|i| format!("dev{i:05}")).collect();
+        for (i, id) in ids.iter().enumerate() {
+            let mut vals: Vec<(String, String, String)> =
+                (0..295).map(|k| (format!("InternetGatewayDevice.X.{k}.Value"), "x".into(), "xsd:string".into())).collect();
+            vals.push((PPP.into(), format!("user{i}"), "xsd:string".into()));
+            vals.push((IP.into(), format!("10.{}.{}.1", i / 250, i % 250), "xsd:string".into()));
+            vals.push((RX.into(), format!("-{}.5", 15 + i % 15), "xsd:string".into()));
+            vals.push((UP.into(), format!("{}", i * 37), "xsd:unsignedInt".into()));
+            db.upsert_values(id, &vals, 1);
+        }
+        for key in [SortKey::Pppoe, SortKey::WanIp, SortKey::Rx, SortKey::Uptime] {
+            let t = std::time::Instant::now();
+            let mut by: HashMap<String, Vec<(String, String)>> = HashMap::new();
+            for (d, p, v) in db.summary_rows_like(&ids, key.patterns()) {
+                by.entry(d).or_default().push((p, v));
+            }
+            let s: HashMap<String, Value> = by.into_iter().map(|(d, r)| (d, summarize(r))).collect();
+            let mut devs: Vec<DeviceRow> = ids.iter().map(|id| dev(id, id, 1)).collect();
+            sort_devices(&mut devs, key, false, &s);
+            eprintln!("BENCH {key:?}: {:?}", t.elapsed());
+        }
     }
 }

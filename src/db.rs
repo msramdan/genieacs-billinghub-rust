@@ -630,20 +630,32 @@ impl Db {
 
     /// (device_id, path, value) of the UI summary columns for the given devices.
     pub fn summary_rows(&self, ids: &[String]) -> Vec<(String, String, String)> {
-        if ids.is_empty() {
+        self.summary_rows_like(ids, SUMMARY_LIKE)
+    }
+
+    /// (device, path, value) rows of `ids` whose path matches one of `patterns` (LIKE, from SUMMARY_LIKE).
+    /// Queried in chunks so any number of ids stays under SQLite's bound-parameter limit, and the lock is
+    /// released between chunks so informs are not held up while a large device list is sorted.
+    pub fn summary_rows_like(&self, ids: &[String], patterns: &[&str]) -> Vec<(String, String, String)> {
+        if ids.is_empty() || patterns.is_empty() {
             return vec![];
         }
-        let c = self.conn.lock();
-        let ph = (1..=ids.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(",");
-        let like = SUMMARY_LIKE.iter().map(|p| format!("path LIKE '{p}'")).collect::<Vec<_>>().join(" OR ");
-        let sql = format!(
-            "SELECT device_id,path,value FROM params WHERE device_id IN ({ph}) AND value IS NOT NULL AND value<>'' AND ({like})"
-        );
-        let mut st = c.prepare(&sql).unwrap();
-        st.query_map(params_from_iter(ids.iter()), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .unwrap()
-            .filter_map(Result::ok)
-            .collect()
+        let like = patterns.iter().map(|p| format!("path LIKE '{p}'")).collect::<Vec<_>>().join(" OR ");
+        let mut out = Vec::new();
+        for chunk in ids.chunks(500) {
+            let c = self.conn.lock();
+            let ph = (1..=chunk.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(",");
+            let sql = format!(
+                "SELECT device_id,path,value FROM params WHERE device_id IN ({ph}) AND value IS NOT NULL AND value<>'' AND ({like})"
+            );
+            let mut st = c.prepare_cached(&sql).unwrap();
+            out.extend(
+                st.query_map(params_from_iter(chunk.iter()), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .unwrap()
+                    .filter_map(Result::ok),
+            );
+        }
+        out
     }
 
     /// Device ids whose PPPoE username, SSID or WAN IP contains `needle` (case-insensitive).

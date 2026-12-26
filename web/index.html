@@ -209,6 +209,13 @@ svg.cols line.base{stroke:var(--line2);stroke-width:1;vector-effect:non-scaling-
 .tbl-wrap{border:1px solid var(--line);border-radius:var(--r2);overflow:clip;background:var(--panel)}
 table{width:100%;border-collapse:collapse}
 thead th{position:sticky;top:60px;z-index:2;background:var(--panel);text-align:left;font:500 10.5px/1 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--fg3);padding:12px 14px;border-bottom:1px solid var(--line);white-space:nowrap}
+thead th[data-sort]{cursor:pointer;user-select:none}
+thead th[data-sort]:hover{color:var(--fg)}
+thead th[data-sort]::after{content:"↕";margin-left:5px;opacity:0;font-size:10px}
+thead th[data-sort]:hover::after{opacity:.45}
+thead th[aria-sort=ascending],thead th[aria-sort=descending]{color:var(--fg)}
+thead th[aria-sort=ascending]::after{content:"▲";opacity:.9}
+thead th[aria-sort=descending]::after{content:"▼";opacity:.9}
 tbody td{padding:0 14px;height:46px;border-bottom:1px solid var(--line);white-space:nowrap;max-width:260px;overflow:hidden;text-overflow:ellipsis}
 tbody tr:last-child td{border-bottom:0}
 .click tbody tr{cursor:pointer;transition:background .08s}
@@ -629,7 +636,7 @@ dialog::backdrop{background:rgba(5,6,4,.55)}
       <div class="tbl-wrap cards click" id="devWrap">
         <div class="selall" id="selAll" hidden></div>
         <table>
-          <thead><tr><th class="c-chk"><input type="checkbox" id="chkAll" title="Pilih semua di halaman"></th><th>Perangkat</th><th>PPPoE</th><th>IP WAN</th><th class="c-ssid">SSID</th><th class="c-fw">Firmware</th><th>Redaman</th><th class="c-up">Uptime</th><th class="r">Inform</th></tr></thead>
+          <thead id="devHead"><tr><th class="c-chk"><input type="checkbox" id="chkAll" title="Pilih semua di halaman"></th><th data-sort="serial">Perangkat</th><th data-sort="pppoe">PPPoE</th><th data-sort="wanIp">IP WAN</th><th class="c-ssid" data-sort="ssid">SSID</th><th class="c-fw" data-sort="firmware">Firmware</th><th data-sort="rxPower">Redaman</th><th class="c-up" data-sort="uptime">Uptime</th><th class="r" data-sort="lastInform">Inform</th></tr></thead>
           <tbody id="rows"></tbody>
         </table>
       </div>
@@ -765,7 +772,7 @@ const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt
 const ic = (n, cls = "i") => `<svg class="${cls}"><use href="#i-${n}"/></svg>`;
 const spinIc = n => `${ic(n, "i ico")}${ic("spin", "i spin")}`;
 const nf = n => Number(n || 0).toLocaleString("id-ID");
-const S = { view: "overview", q: "", state: "", tag: "", page: 1, size: 50, total: 0, sel: null, dev: null, tab: "summary", pf: "", pmode: "tree", open: new Set(), me: null, stats: null, chk: new Set(), pageIds: [], settings: null, wanAdd: false, wanEdit: null };
+const S = { view: "overview", q: "", state: "", tag: "", page: 1, size: 50, ...devSortLoad(), total: 0, sel: null, dev: null, tab: "summary", pf: "", pmode: "tree", open: new Set(), me: null, stats: null, chk: new Set(), pageIds: [], settings: null, wanAdd: false, wanEdit: null };
 const LV = { viewer: 1, operator: 2, admin: 3 };
 const can = r => !!(S.me && LV[S.me.user.role] >= LV[r]);
 const ROLE = { admin: "Admin", operator: "Operator", viewer: "Viewer" };
@@ -1025,6 +1032,32 @@ async function loadStats() {
 
 /* ---------- devices ---------- */
 let qTimer = null, devSeq = 0;
+// called while S is being built (before the consts below exist): keep everything it needs inside it
+function devSortLoad() {
+  const keys = ["serial", "pppoe", "wanIp", "ssid", "firmware", "rxPower", "uptime", "lastInform"];
+  try { const v = JSON.parse(localStorage.bhDevSort || "null"); if (v && keys.includes(v.sort) && (v.dir === "asc" || v.dir === "desc")) return { sort: v.sort, dir: v.dir }; } catch (e) {}
+  return { sort: "", dir: "asc" };
+}
+function devQuery(extra) {
+  const p = { q: S.q, state: S.state, tag: S.tag, page: S.page, size: S.size, ...extra };
+  if (S.sort) { p.sort = S.sort; p.dir = S.dir; }
+  return new URLSearchParams(p);
+}
+function syncSortHead() {
+  $$("#devHead th[data-sort]").forEach(th => {
+    const on = th.dataset.sort === S.sort;
+    if (on) th.setAttribute("aria-sort", S.dir === "desc" ? "descending" : "ascending"); else th.removeAttribute("aria-sort");
+    th.title = on ? (S.dir === "asc" ? "Urut naik (A–Z / kecil–besar) · klik untuk urut turun" : "Urut turun (Z–A / besar–kecil) · klik untuk kembali ke urutan inform terbaru") : "Klik untuk mengurutkan";
+  });
+}
+$("#devHead").addEventListener("click", e => {
+  const th = e.target.closest("th[data-sort]"); if (!th) return;
+  const k = th.dataset.sort;
+  // asc -> desc -> default (newest inform first)
+  if (S.sort !== k) { S.sort = k; S.dir = "asc"; } else if (S.dir === "asc") S.dir = "desc"; else { S.sort = ""; S.dir = "asc"; }
+  if (S.sort) localStorage.bhDevSort = JSON.stringify({ sort: S.sort, dir: S.dir }); else localStorage.removeItem("bhDevSort");
+  S.page = 1; syncSortHead(); loadDevices();
+});
 function skeleton(n = 8) {
   const cols = ["c-chk", "c-dev", "c-ppp", "c-ip", "c-ssid", "c-fw", "c-rx", "c-up", "c-inf r"], w = [0, 150, 110, 100, 120, 90, 60, 50, 50];
   return Array.from({ length: n }, () => `<tr class="skel">${cols.map((c, i) => `<td class="${c}">${w[i] ? `<div style="width:${w[i] * (.6 + Math.random() * .4)}px"></div>` : ""}</td>`).join("")}</tr>`).join("");
@@ -1042,8 +1075,8 @@ async function loadDevices(quiet) {
   $("#devWrap").classList.toggle("nochk", !chk);
   $$("#devWrap .c-chk").forEach(e => e.hidden = !chk);
   if (!quiet) { $("#rows").innerHTML = skeleton(); loadTags().catch(() => {}); }
-  const p = new URLSearchParams({ q: S.q, state: S.state, tag: S.tag, page: S.page, size: S.size });
-  const { data } = await api("/devices?" + p);
+  syncSortHead();
+  const { data } = await api("/devices?" + devQuery());
   if (seq !== devSeq) return;
   S.total = data.total; S.pageIds = data.items.map(d => d.id);
   const c = data.counts || {};
@@ -1088,8 +1121,10 @@ function syncChk() {
 }
 async function selectAllResults() {
   const pages = Math.ceil(Math.min(S.total, 1000) / 500);
+  const base = devQuery({ size: 500 }); // one filter/sort for every page, even if the user re-sorts meanwhile
   for (let p = 1; p <= pages; p++) {
-    const { data } = await api("/devices?" + new URLSearchParams({ q: S.q, state: S.state, tag: S.tag, page: p, size: 500 }));
+    base.set("page", p);
+    const { data } = await api("/devices?" + base);
     data.items.forEach(d => S.chk.add(d.id));
   }
   syncChk();
